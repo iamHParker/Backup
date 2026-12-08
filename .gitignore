@@ -1,0 +1,8 @@
+build/
+dist/
+buildenv/
+__pycache__/
+*.spec
+*.pyc
+BackupMint
+BackupWindow.exe
