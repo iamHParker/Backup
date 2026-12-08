@@ -23,13 +23,14 @@ thread ten times a second.  This is the safe way to use tkinter with threads.
 Where things are stored
 -----------------------
   ~/.backup_checker.json       last folders and options used
-  ~/BackupChecker_logs/        one log file per scan and per commit,
-                               plus crash.log if something unexpected fails
+  ~/BackupChecker_logs/        one log file per scan problem list and per
+                               commit, plus crash.log if something unexpected fails
   (~ is your home folder: C:\\Users\\<you> on Windows, /home/<you> on Mint)
 """
 
 import json
 import os
+import platform
 import queue
 import sys
 import threading
@@ -40,12 +41,16 @@ from tkinter import ttk, filedialog, messagebox
 from concurrent.futures import ThreadPoolExecutor
 
 import backup_engine as eng
+from version import __version__, FIELD_TESTED
 
 APP_TITLE = "Backup Checker"
-APP_VERSION = "1.1"
+APP_VERSION = __version__
+BANNER = ("UNDER CONSTRUCTION  -  version " + __version__ + " has not been field-tested yet.  "
+          "Try it on COPIES of your files (or a spare USB stick) before trusting it with real data.")
 SETTINGS = os.path.join(os.path.expanduser("~"), ".backup_checker.json")
 LOG_DIR = os.path.join(os.path.expanduser("~"), "BackupChecker_logs")
 
+ORANGE = "#B06000"
 # Text colour per status (used as Treeview row tags)
 COLOURS = {
     eng.SAME: "#000000",
@@ -53,8 +58,8 @@ COLOURS = {
     eng.DST_ONLY: "#C00000",
     eng.SRC_NEWER: "#0050C8",     # blue   - source is newer
     eng.DST_NEWER: "#8000A0",     # purple - USB is newer
-    eng.CONFLICT: "#B06000",      # orange - same date, different size
 }
+COLOURS.update({st: ORANGE for st in eng.ATTENTION})   # orange - check by hand
 # Text shown in the Action column
 ARROWS = {
     eng.SAME: "",
@@ -62,7 +67,14 @@ ARROWS = {
     eng.SRC_NEWER: "newer  \u2192",
     eng.DST_ONLY: "\u2190  copy",
     eng.DST_NEWER: "\u2190  newer",
-    eng.CONFLICT: "check by hand",
+    eng.CONFLICT: "check: size",
+    eng.TIME_SHIFT: "check: hours",
+    eng.BAD_DATE: "check: date",
+    eng.NAME_CLASH: "check: case",
+    eng.TYPE_CLASH: "check: folder",
+    eng.UNREADABLE: "unreadable",
+    eng.BAD_NAME: "check: name",
+    eng.TOO_BIG: "too big",
 }
 
 
@@ -85,8 +97,10 @@ def write_crash_log(text):
     """Record an unexpected error so it can be reported; never raises."""
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
-        with open(os.path.join(LOG_DIR, "crash.log"), "a", encoding="utf-8") as f:
-            f.write(f"\n===== {time.ctime()}  version {APP_VERSION} =====\n{text}\n")
+        with open(os.path.join(LOG_DIR, "crash.log"), "a", encoding="utf-8",
+                  errors="backslashreplace") as f:
+            f.write(f"\n===== {time.ctime()}  version {APP_VERSION}  "
+                    f"{platform.platform()}  Python {platform.python_version()} =====\n{text}\n")
     except OSError:
         pass
 
@@ -102,19 +116,22 @@ class App:
 
         self.q = queue.Queue()          # messages from worker threads
         self.busy = False
+        self.closing = False
         self.cancel_flag = False
-        self.src_files = {}
-        self.dst_files = {}
-        self.statuses = {}
-        self.scan_errors = []
+        self.entries = {}               # {rel: engine Entry} from the last scan
+        self.src_scan = None            # engine ScanResult objects
+        self.dst_scan = None
+        self.drives = (None, None)      # engine DriveInfo for source, destination
         self.syncing = False
         self.scanned_paths = ("", "")   # folders the current results belong to
+        self.iids = {}                  # tree row id -> rel
 
         self.src_var = tk.StringVar()
         self.dst_var = tk.StringVar()
         self.diff_only = tk.BooleanVar(value=True)
         self.allow_dst = tk.BooleanVar(value=True)
         self.include_hidden = tk.BooleanVar(value=False)
+        self.verify = tk.BooleanVar(value=False)
         self.load_settings()
 
         self.build_ui()
@@ -123,6 +140,9 @@ class App:
 
     # ------------------------------------------------------------- layout
     def build_ui(self):
+        if not FIELD_TESTED:
+            tk.Label(self.root, text=BANNER, bg="#FFD700", fg="#000000", font=("TkDefaultFont", 10, "bold"),
+                     padx=6, pady=4, wraplength=1200).pack(fill="x")
         top = ttk.Frame(self.root, padding=6)
         top.pack(fill="x")
 
@@ -147,9 +167,11 @@ class App:
                         command=self.refresh_trees).pack(side="left", padx=(12, 6))
         ttk.Checkbutton(bar, text="Include hidden and system files", variable=self.include_hidden,
                         command=self.options_changed).pack(side="left", padx=6)
-        ttk.Checkbutton(bar, text="Ignore 1-hour daylight-saving shift", variable=self.allow_dst,
+        ttk.Checkbutton(bar, text="Ignore daylight-saving / time-zone shifts", variable=self.allow_dst,
                         command=self.options_changed).pack(side="left", padx=6)
-        ttk.Button(bar, text="Open log folder", command=self.open_logs).pack(side="right")
+        ttk.Checkbutton(bar, text="Verify copies (slower)", variable=self.verify).pack(side="left", padx=6)
+        ttk.Button(bar, text="About", command=self.about).pack(side="right")
+        ttk.Button(bar, text="Open log folder", command=self.open_logs).pack(side="right", padx=4)
 
         panes = ttk.PanedWindow(self.root, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=6, pady=6)
@@ -169,6 +191,8 @@ class App:
         self.progress.pack(fill="x")
         self.status = ttk.Label(bottom, text="Choose the two folders and press Scan.")
         self.status.pack(fill="x", pady=(4, 0))
+        self.detail = ttk.Label(bottom, text="", foreground=ORANGE, wraplength=1200, justify="left")
+        self.detail.pack(fill="x")
 
     def make_tree(self, panes, title):
         frame = ttk.Frame(panes)
@@ -218,22 +242,21 @@ class App:
         self.status.config(text="Cancelling... (files already being copied will finish)")
 
     def options_changed(self):
-        """Hidden-file and daylight-saving options change what a scan finds,
+        """Hidden-file and time-shift options change what a scan finds,
         so old results are cleared and a new scan is required."""
-        if self.statuses and not self.busy:
+        if self.entries and not self.busy:
             self.clear_results("Options changed. Press Scan to update the comparison.")
 
     def clear_results(self, message):
-        self.statuses, self.src_files, self.dst_files = {}, {}, {}
+        self.entries, self.src_scan, self.dst_scan = {}, None, None
         self.refresh_trees()
         self.set_busy(False)
         self.status.config(text=message)
 
     def pending_actions(self):
-        if not self.statuses:
+        if not self.entries or not self.src_scan:
             return []
-        src, dst = self.scanned_paths
-        return eng.build_actions(self.statuses, src, dst)
+        return eng.build_actions(self.entries, self.src_scan, self.dst_scan)
 
     def check_folders(self):
         """Return True if both folders exist and are separate."""
@@ -264,6 +287,7 @@ class App:
         self.cancel_flag = False
         self.set_busy(True)
         self.btn_commit.config(state="disabled")
+        self.detail.config(text="")
         self.progress.config(mode="indeterminate")
         self.progress.start(10)
         self.status.config(text="Scanning...")
@@ -287,123 +311,171 @@ class App:
             cancel = lambda: self.cancel_flag
             # Scan both drives at the same time (they are different devices)
             with ThreadPoolExecutor(max_workers=2) as pool:
+                fsd = pool.submit(eng.probe_drive, src)
+                fdd = pool.submit(eng.probe_drive, dst)
                 fs = pool.submit(eng.scan_tree, src, prog("src"), cancel, hidden)
                 fd = pool.submit(eng.scan_tree, dst, prog("dst"), cancel, hidden)
-                src_files, e1, h1 = fs.result()
-                dst_files, e2, h2 = fd.result()
-            if self.cancel_flag:
+                sdrive, ddrive = fsd.result(), fdd.result()
+                ss, ds = fs.result(), fd.result()
+            if self.cancel_flag or ss.cancelled or ds.cancelled:
                 self.q.put(("scan_cancelled", None))
                 return
-            statuses = eng.compare(src_files, dst_files, allow)
-            errors = [f"[source] {e}" for e in e1] + [f"[USB] {e}" for e in e2]
-            self.q.put(("scan_done", (src, dst, src_files, dst_files, statuses,
-                                      errors, h1 + h2, time.time() - t0)))
+            entries = eng.compare(ss, ds, allow, sdrive, ddrive)
+            self.q.put(("scan_done", (src, dst, ss, ds, (sdrive, ddrive), entries,
+                                      time.time() - t0)))
         except Exception:
             self.q.put(("worker_error", ("scanning", traceback.format_exc())))
 
     def scan_finished(self, data):
-        src, dst, self.src_files, self.dst_files, self.statuses, errors, hidden, secs = data
+        src, dst, self.src_scan, self.dst_scan, self.drives, self.entries, secs = data
         self.scanned_paths = (src, dst)
-        self.scan_errors = errors
+        ss, ds = self.src_scan, self.dst_scan
         self.progress.stop()
         self.progress.config(mode="determinate", value=0)
         self.refresh_trees()
         self.set_busy(False)
         text = self.summary() + f"   (scan {secs:.1f} s)"
+        hidden = ss.skipped_hidden + ds.skipped_hidden
         if hidden:
             text += f"   {hidden:,} hidden/system items skipped."
         self.status.config(text=text)
-        if errors:
-            log_path = self.write_scan_log(errors)
+
+        if ss.top_unreadable or ds.top_unreadable:
+            which = src if ss.top_unreadable else dst
+            messagebox.showerror(APP_TITLE, f"The folder could not be read:\n{which}\n\n"
+                                 "Nothing will be copied. Check the drive or network connection "
+                                 "and press Scan again.")
+        problems = self.scan_problems()
+        if problems:
+            log_path = self.write_scan_log(problems)
             messagebox.showwarning(
                 APP_TITLE,
-                f"{len(errors):,} files or folders could not be read and were left out.\n"
-                f"These are usually locked system files or folders you have no permission for.\n\n"
-                f"First few:\n" + "\n".join(errors[:8]) +
+                f"{len(problems):,} items need your attention (they will NOT be copied).\n\n"
+                f"First few:\n" + "\n".join(problems[:8]) +
                 (f"\n\nFull list: {log_path}" if log_path else ""))
+        if eng.looks_like_time_shift(self.entries):
+            messagebox.showwarning(
+                APP_TITLE, "Many files have the same size but dates that differ by an exact number "
+                           "of hours.\n\nThis usually means a computer's clock or time zone is set "
+                           "differently, not that the files were edited. They are marked orange and "
+                           "will not be copied. Check the clock and time-zone settings.")
+        for drive, name in ((self.drives[0], "source"), (self.drives[1], "destination")):
+            if drive and drive.writable is False:
+                messagebox.showwarning(APP_TITLE, f"The {name} folder cannot be written to "
+                                                  f"({drive.error}).\nCopies to it will fail.")
 
-    def write_scan_log(self, errors):
+    def scan_problems(self):
+        """Lines describing everything that needs a person: unreadable items,
+        skipped links, and every file with an attention status."""
+        ss, ds = self.src_scan, self.dst_scan
+        lines = [f"[source] {x}" for x in ss.errors] + [f"[USB] {x}" for x in ds.errors]
+        lines += [f"[source] {eng.safe_text(x)}: link/shortcut, not followed" for x in ss.links]
+        lines += [f"[USB] {eng.safe_text(x)}: link/shortcut, not followed" for x in ds.links]
+        for rel in sorted(self.entries):
+            e = self.entries[rel]
+            if e.status in eng.ATTENTION and e.status != eng.UNREADABLE:
+                lines.append(f"{eng.safe_text(rel)}: {e.status}" + (f" ({e.note})" if e.note else ""))
+        return lines
+
+    def write_scan_log(self, lines):
         try:
             os.makedirs(LOG_DIR, exist_ok=True)
             path = os.path.join(LOG_DIR, time.strftime("scan_problems_%Y%m%d_%H%M%S.txt"))
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(f"{APP_TITLE} {APP_VERSION} - items that could not be read\n")
+            with open(path, "w", encoding="utf-8", errors="backslashreplace") as f:
+                f.write(f"{APP_TITLE} {APP_VERSION} - items that need attention\n")
                 f.write(f"Source:      {self.scanned_paths[0]}\nDestination: {self.scanned_paths[1]}\n\n")
-                f.write("\n".join(errors) + "\n")
+                f.write("\n".join(lines) + "\n\nWhat the reasons mean:\n")
+                for st, text in eng.EXPLAIN.items():
+                    f.write(f"  {st}: {text}\n")
             return path
         except OSError:
             return None
 
     def summary(self):
-        c = {}
-        for st in self.statuses.values():
-            c[st] = c.get(st, 0) + 1
-        to_dst = c.get(eng.SRC_ONLY, 0) + c.get(eng.SRC_NEWER, 0)
-        to_src = c.get(eng.DST_ONLY, 0) + c.get(eng.DST_NEWER, 0)
-        txt = (f"{len(self.statuses):,} files.  Same: {c.get(eng.SAME, 0):,}.  "
+        c = eng.count_statuses(self.entries)
+        to_dst = sum(c.get(s, 0) for s in eng.COPY_TO_DST)
+        to_src = sum(c.get(s, 0) for s in eng.COPY_TO_SRC)
+        att = sum(c.get(s, 0) for s in eng.ATTENTION)
+        txt = (f"{len(self.entries):,} files.  Same: {c.get(eng.SAME, 0):,}.  "
                f"To copy \u2192 USB: {to_dst:,}.  To copy \u2190 source: {to_src:,}.")
-        if c.get(eng.CONFLICT):
-            txt += f"  Same date, different size (left alone): {c[eng.CONFLICT]:,}."
+        if att:
+            txt += f"  Check by hand (orange, not copied): {att:,}."
         return txt
 
     # -------------------------------------------------------------- trees
     def refresh_trees(self):
-        """Rebuild both trees from self.statuses."""
+        """Rebuild both trees from self.entries."""
         for t in (self.src_tree, self.dst_tree):
             t.delete(*t.get_children())
-        src, dst = self.scanned_paths if self.statuses else (self.src_var.get(), self.dst_var.get())
+        self.iids = {}
+        src, dst = self.scanned_paths if self.entries else (self.src_var.get(), self.dst_var.get())
         self.src_head.config(text=f"SOURCE:  {src}")
         self.dst_head.config(text=f"DESTINATION:  {dst}")
-        if not self.statuses:
+        if not self.entries:
             return
         only = self.diff_only.get()
-        rels = [r for r, st in self.statuses.items() if not (only and st == eng.SAME)]
+        rels = [r for r, e in self.entries.items() if not (only and e.status == eng.SAME)]
         if not rels:
             for t in (self.src_tree, self.dst_tree):
                 t.insert("", "end", iid="none", text="(no differences - everything is up to date)")
             return
         # Folders before files at each level, alphabetical, ignoring case
         rels.sort(key=lambda r: [p.lower() for p in r.split(os.sep)])
-        folders_made = set()
+        folder_ids = {}
         diff_folders = {}
         for rel in rels:
             parts = rel.split(os.sep)
             parent = ""
             for i in range(len(parts) - 1):
-                fid = "D:" + os.sep.join(parts[: i + 1])
-                if fid not in folders_made:
+                key = eng.path_key(os.sep.join(parts[: i + 1]))
+                fid = folder_ids.get(key)
+                if fid is None:
+                    fid = folder_ids[key] = f"d{len(folder_ids)}"
                     for t in (self.src_tree, self.dst_tree):
-                        t.insert(parent, "end", iid=fid, text=parts[i])
-                    folders_made.add(fid)
-                if self.statuses[rel] != eng.SAME:
+                        t.insert(parent, "end", iid=fid, text=eng.safe_text(parts[i]))
+                if self.entries[rel].status != eng.SAME:
                     diff_folders[fid] = diff_folders.get(fid, 0) + 1
                 parent = fid
             self.add_file_row(parent, rel, parts[-1])
         for fid, n in diff_folders.items():
             for t in (self.src_tree, self.dst_tree):
-                t.item(fid, tags=("folderdiff",), values=("", "", f"{n} to copy"))
+                t.item(fid, tags=("folderdiff",), values=("", "", f"{n} differ"))
 
     def add_file_row(self, parent, rel, name):
-        st = self.statuses[rel]
-        fid = "F:" + rel
-        for tree, files in ((self.src_tree, self.src_files), (self.dst_tree, self.dst_files)):
-            info = files.get(rel)
+        e = self.entries[rel]
+        fid = f"f{len(self.iids)}"
+        self.iids[fid] = rel
+        name = eng.safe_text(name)
+        for tree, scan, srel in ((self.src_tree, self.src_scan, e.src_rel),
+                                 (self.dst_tree, self.dst_scan, e.dst_rel)):
+            info = scan.files.get(srel) if srel else None
             if info:
-                vals = (fmt_size(info[0]), fmt_time(info[1]), ARROWS[st])
-                tree.insert(parent, "end", iid=fid, text=name, values=vals, tags=(st,))
+                vals = (fmt_size(info[0]), fmt_time(info[1]), ARROWS[e.status])
+                tree.insert(parent, "end", iid=fid, text=name, values=vals, tags=(e.status,))
             else:
                 tree.insert(parent, "end", iid=fid, text=name + "   (missing)",
-                            values=("", "", ARROWS[st]), tags=("missing",))
+                            values=("", "", ARROWS[e.status]), tags=("missing",))
 
     def sync_select(self, a, b):
+        sel = a.selection()
+        if sel:
+            self.show_detail(sel[0])
         if self.syncing:
             return
-        sel = a.selection()
         if sel and b.exists(sel[0]):
             self.syncing = True
             b.selection_set(sel[0])
             b.see(sel[0])
             self.root.after_idle(lambda: setattr(self, "syncing", False))
+
+    def show_detail(self, iid):
+        """Explain an orange row in plain words under the status line."""
+        e = self.entries.get(self.iids.get(iid, ""))
+        if e and e.status in eng.ATTENTION:
+            self.detail.config(text=f"{eng.safe_text(e.rel)}:  {eng.EXPLAIN[e.status]}"
+                                    + (f"  ({e.note})" if e.note else ""))
+        else:
+            self.detail.config(text="")
 
     def sync_open(self, a, b, is_open):
         iid = a.focus()
@@ -419,36 +491,55 @@ class App:
             messagebox.showwarning(APP_TITLE, "The folders were changed after the scan.\n"
                                               "Please press Scan again before copying.")
             return
-        if not (os.path.isdir(src) and os.path.isdir(dst)):
-            messagebox.showerror(APP_TITLE, "One of the folders is no longer available.\n"
-                                            "Check the USB drive and NAS connection, then Scan again.")
-            return
+        for root, scan in ((src, self.src_scan), (dst, self.dst_scan)):
+            why = eng.root_problem(root, scan.dev)
+            if why:
+                messagebox.showerror(APP_TITLE, f"{why}\n\nCheck the USB drive and NAS connection, "
+                                                "then Scan again.")
+                return
         actions = self.pending_actions()
         if not actions:
             messagebox.showinfo(APP_TITLE, "Nothing to copy.")
             return
 
-        st = self.statuses
-        to_dst = [r for r, v in st.items() if v in (eng.SRC_ONLY, eng.SRC_NEWER)]
-        to_src = [r for r, v in st.items() if v in (eng.DST_ONLY, eng.DST_NEWER)]
-        sizes = {os.path.join(src, r): self.src_files[r][0] for r in to_dst}
-        sizes.update({os.path.join(dst, r): self.dst_files[r][0] for r in to_src})
-        total = sum(sizes.values())
+        to_dst = [a for a in actions if a.to_dst]
+        to_src = [a for a in actions if not a.to_dst]
+        total = sum(a.size for a in actions)
+
+        # Sanity checks that catch "wrong folder" and "drive not connected"
+        n_src, n_dst = len(self.src_scan.files), len(self.dst_scan.files)
+        if n_src == 0 and n_dst > 0:
+            if not messagebox.askyesno(APP_TITLE, "WARNING: the SOURCE folder is empty.\n\n"
+                                       f"{n_dst:,} files would be copied from the USB drive INTO it.\n"
+                                       "Is the NAS / drive connected and is this the right folder?\n\n"
+                                       "Continue anyway?", icon="warning", default="no"):
+                return
+        elif len(to_src) > 20 and len(to_src) > 0.5 * max(1, n_src):
+            if not messagebox.askyesno(APP_TITLE, f"WARNING: {len(to_src):,} files would be copied from "
+                                       "the USB drive INTO the source folder. That is more than half "
+                                       "of the source.\n\nDid you choose the matching folders on both "
+                                       "sides?\n\nContinue anyway?", icon="warning", default="no"):
+                return
 
         # Make sure each target drive has room before starting
-        space = eng.space_check(actions, sizes)
+        clusters = {d.root: d.cluster for d in self.drives if d}
+        space = eng.space_check(actions, clusters)
         if space:
             if not messagebox.askyesno(APP_TITLE, "There may not be enough free space:\n\n"
                                        + "\n".join(space) +
-                                       "\n\nCopy anyway?  (The copy stops by itself if a drive fills up.)"):
+                                       "\n\nCopy anyway?  (The copy stops by itself if a drive fills up.)",
+                                       icon="warning", default="no"):
                 return
 
-        over = sum(1 for a in actions if a[2])
+        over = sum(1 for a in actions if a.overwrite)
+        att = sum(1 for e in self.entries.values() if e.status in eng.ATTENTION)
         msg = (f"Copy {len(actions):,} files ({fmt_size(total)})?\n\n"
                f"  Source \u2192 USB:  {len(to_dst):,}\n"
                f"  USB \u2192 Source:  {len(to_src):,}\n\n"
                f"{over:,} older copies will be moved to a '{eng.RECYCLE_NAME}' folder\n"
                f"inside their own directory. Nothing is deleted.")
+        if att:
+            msg += f"\n\n{att:,} orange 'check by hand' files will be left alone."
         if not messagebox.askokcancel(APP_TITLE, msg):
             return
         try:
@@ -464,19 +555,18 @@ class App:
         self.set_busy(True)
         self.btn_commit.config(state="disabled")
         self.progress.config(mode="determinate", maximum=len(actions), value=0)
-        threading.Thread(target=self.commit_worker, args=(actions, log_path, src, dst),
+        threading.Thread(target=self.commit_worker,
+                         args=(actions, log_path, src, dst, self.verify.get(),
+                               self.include_hidden.get(), self.allow_dst.get()),
                          daemon=True).start()
 
-    def commit_worker(self, actions, log_path, src, dst):
+    def commit_worker(self, actions, log_path, src, dst, verify, hidden, allow):
         """Runs on a background thread.  Never touches the window."""
         lf = None
         try:
             t0 = time.time()
             if log_path:
-                lf = open(log_path, "w", encoding="utf-8")
-                lf.write(f"{APP_TITLE} {APP_VERSION} log  {time.ctime()}\n")
-                lf.write(f"Source:      {src}\nDestination: {dst}\n")
-                lf.write(f"Files to copy: {len(actions)}\n\n")
+                lf = open(log_path, "w", encoding="utf-8", errors="backslashreplace")
             lock = threading.Lock()
 
             def log(line):
@@ -485,16 +575,38 @@ class App:
                         lf.write(line + "\n")
                         lf.flush()
 
+            sd, dd = self.drives
+            log(f"{APP_TITLE} {APP_VERSION} log  {time.ctime()}")
+            if not FIELD_TESTED:
+                log("NOTE: this version has not been field-tested yet (under construction).")
+            log(f"Computer:    {platform.platform()}  (Python {platform.python_version()})")
+            log(f"Source:      {src}   [{sd.describe() if sd else '?'}]")
+            log(f"Destination: {dst}   [{dd.describe() if dd else '?'}]")
+            log(f"Options:     hidden files {'included' if hidden else 'skipped'}, "
+                f"time-shift allowance {'on' if allow else 'off'}, "
+                f"verify {'on' if verify else 'off'}")
+            log(f"Files to copy: {len(actions)}\n")
+
+            tidied = eng.tidy_leftovers(self.src_scan, log) + eng.tidy_leftovers(self.dst_scan, log)
+            if tidied:
+                log("")
+
             def prog(done, total):
                 self.q.put(("copy_progress", (done, total)))
 
-            copied, nbytes, errors, stopped = eng.run_actions(
-                actions, workers=4, progress=prog, log=log, cancel=lambda: self.cancel_flag)
+            res = eng.run_actions(actions, workers=eng.COPY_WORKERS, progress=prog, log=log,
+                                  cancel=lambda: self.cancel_flag, verify=verify)
             secs = time.time() - t0
-            log(f"\nCopied {copied} files, {fmt_size(nbytes)}, in {secs:.1f} s.  Failed: {len(errors)}.")
-            if stopped:
-                log(f"Run ended early: {stopped}")
-            self.q.put(("copy_done", (copied, nbytes, errors, stopped, secs, log_path)))
+            att = [e for e in self.entries.values() if e.status in eng.ATTENTION]
+            if att:
+                log(f"\nLeft alone - check by hand ({len(att)}):")
+                for e in sorted(att, key=lambda x: x.rel):
+                    log(f"  {eng.safe_text(e.rel)}: {e.status}" + (f" ({e.note})" if e.note else ""))
+            log(f"\nCopied {res.copied} files, {fmt_size(res.nbytes)}, in {secs:.1f} s.  "
+                f"Failed: {len(res.errors)}.  Skipped (changed since scan): {len(res.skipped)}.")
+            if res.stopped:
+                log(f"Run ended early: {res.stopped}")
+            self.q.put(("copy_done", (res, secs, log_path)))
         except Exception:
             self.q.put(("worker_error", ("copying", traceback.format_exc())))
         finally:
@@ -505,20 +617,27 @@ class App:
                     pass
 
     def commit_finished(self, data):
-        copied, nbytes, errors, stopped, secs, log_path = data
+        res, secs, log_path = data
         self.set_busy(False)
-        rate = nbytes / secs / 1048576 if secs > 0 else 0
-        msg = f"Copied {copied:,} files ({fmt_size(nbytes)}) in {secs:.1f} s  ({rate:.1f} MB/s)."
-        if stopped == "cancelled":
+        if self.closing:
+            self.root.destroy()
+            return
+        rate = res.nbytes / secs / 1048576 if secs > 0 else 0
+        msg = f"Copied {res.copied:,} files ({fmt_size(res.nbytes)}) in {secs:.1f} s  ({rate:.1f} MB/s)."
+        if res.stopped == "cancelled":
             msg = "Cancelled.\n\n" + msg
-        elif stopped:
-            msg = f"{stopped}\n\n" + msg
-        if errors:
-            msg += (f"\n\n{len(errors):,} files could not be copied and were skipped "
-                    f"(the originals are untouched). First few:\n" + "\n".join(errors[:8]))
+        elif res.stopped:
+            msg = f"{res.stopped}\n\n" + msg
+        if res.errors:
+            msg += (f"\n\n{len(res.errors):,} files could not be copied "
+                    f"(the originals are untouched). First few:\n" + "\n".join(res.errors[:6]))
+        if res.skipped:
+            msg += (f"\n\n{len(res.skipped):,} files were left alone because they changed after "
+                    f"the scan. First few:\n" + "\n".join(res.skipped[:4]))
         if log_path:
             msg += f"\n\nFull details: {log_path}"
-        (messagebox.showwarning if (errors or stopped) else messagebox.showinfo)(APP_TITLE, msg)
+        bad = res.errors or res.stopped or res.skipped
+        (messagebox.showwarning if bad else messagebox.showinfo)(APP_TITLE, msg)
         self.start_scan()      # rescan so the trees show the new state
 
     # ---------------------------------------------------------- the queue
@@ -530,8 +649,14 @@ class App:
                 if kind == "status":
                     self.status.config(text=data)
                 elif kind == "scan_done":
+                    if self.closing:
+                        self.root.destroy()
+                        return
                     self.scan_finished(data)
                 elif kind == "scan_cancelled":
+                    if self.closing:
+                        self.root.destroy()
+                        return
                     self.progress.stop()
                     self.progress.config(mode="determinate", value=0)
                     self.set_busy(False)
@@ -539,11 +664,18 @@ class App:
                 elif kind == "copy_progress":
                     done, total = data
                     self.progress.config(value=done)
-                    self.status.config(text=f"Copying...  {done:,} of {total:,}")
+                    self.status.config(text=("Finishing the files being copied, then closing...  "
+                                             if self.closing else "Copying...  ")
+                                       + f"{done:,} of {total:,}")
                 elif kind == "copy_done":
                     self.commit_finished(data)
+                    if self.closing:
+                        return
                 elif kind == "worker_error":
                     self.worker_failed(*data)
+                    if self.closing:
+                        self.root.destroy()
+                        return
         except queue.Empty:
             pass
         except Exception:
@@ -556,9 +688,10 @@ class App:
         self.progress.config(mode="determinate", value=0)
         self.set_busy(False)
         self.status.config(text=f"An unexpected error stopped the {what}.")
-        messagebox.showerror(APP_TITLE, f"An unexpected error stopped the {what}.\n\n"
-                                        f"{tb.strip().splitlines()[-1]}\n\n"
-                                        f"Details were saved to {os.path.join(LOG_DIR, 'crash.log')}")
+        if not self.closing:
+            messagebox.showerror(APP_TITLE, f"An unexpected error stopped the {what}.\n\n"
+                                            f"{tb.strip().splitlines()[-1]}\n\n"
+                                            f"Details were saved to {os.path.join(LOG_DIR, 'crash.log')}")
 
     def on_ui_error(self, exc_type, exc, tb):
         """Called by tkinter for any error inside a button or event handler."""
@@ -580,15 +713,20 @@ class App:
             self.dst_var.set(str(s.get("destination", "")))
             self.allow_dst.set(bool(s.get("allow_dst", True)))
             self.include_hidden.set(bool(s.get("include_hidden", False)))
+            self.verify.set(bool(s.get("verify", False)))
         except (OSError, ValueError, AttributeError, tk.TclError):
             pass
 
     def save_settings(self):
         try:
-            with open(SETTINGS, "w", encoding="utf-8") as f:
+            tmp = SETTINGS + ".new"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"source": self.src_var.get(), "destination": self.dst_var.get(),
                            "allow_dst": self.allow_dst.get(),
-                           "include_hidden": self.include_hidden.get()}, f, indent=2)
+                           "include_hidden": self.include_hidden.get(),
+                           "verify": self.verify.get(),
+                           "version": APP_VERSION}, f, indent=2)
+            os.replace(tmp, SETTINGS)
         except OSError:
             pass
 
@@ -603,12 +741,28 @@ class App:
         except Exception as e:
             messagebox.showinfo(APP_TITLE, f"Logs are in:\n{LOG_DIR}\n\n(Could not open the folder: {e})")
 
+    def about(self):
+        messagebox.showinfo(APP_TITLE, f"{APP_TITLE}\nVersion {APP_VERSION}\n\n"
+                                       f"{platform.platform()}\nPython {platform.python_version()}\n\n"
+                                       f"Logs: {LOG_DIR}\n\n"
+                                       + ("" if FIELD_TESTED else "UNDER CONSTRUCTION: not yet field-tested.\n\n") +
+                                       "Licensed under the GNU GPL v3.\n"
+                                       "Please quote the version number when reporting a problem.")
+
     def on_close(self):
-        if self.busy and not messagebox.askyesno(
-                APP_TITLE, "A job is running. Stop and close?\n"
-                           "Files already being copied will be left as they were before."):
+        if self.busy:
+            if not messagebox.askyesno(
+                    APP_TITLE, "A job is running. Stop and close?\n\n"
+                               "The files being copied right now will be finished first "
+                               "(a few seconds), then the window closes."):
+                return
+            # Let the copies in progress finish cleanly; poll_queue closes
+            # the window when the worker reports back.
+            self.closing = True
+            self.cancel_flag = True
+            self.save_settings()
+            self.status.config(text="Finishing the files being copied, then closing...")
             return
-        self.cancel_flag = True
         self.save_settings()
         self.root.destroy()
 
@@ -628,6 +782,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--version" in sys.argv:
+        print(f"{APP_TITLE} {APP_VERSION}")
+        sys.exit(0)
     try:
         main()
     except Exception:

@@ -1,71 +1,109 @@
 # How it works (technical notes)
 
 For anyone reading or changing the code. User instructions are in `README.md`.
+The safety review behind version 1.2.0 is in `docs/REVIEW_1.2.0.md`.
 
 ## Structure
 ```
 backup_app.py      window (tkinter); runs engine calls on background threads
-backup_engine.py   pure file logic; no window code; tested by tests/test_engine.py
+backup_engine.py   pure file logic; no window code
+version.py         __version__ (semantic versioning) and FIELD_TESTED flag
+tests/             test_engine.py (targeted), stress_test.py, gui_smoke_test.py
 ```
+The code must stay compatible with **Python 3.8** (the Windows build uses it so
+the program runs on Windows 7). `vermin -t=3.8- backup_engine.py backup_app.py`
+checks this.
 
 ## Engine pipeline
 | Step | Function | Output |
 |---|---|---|
-| 1 | `scan_tree(root, progress, cancel, include_hidden)` | `{rel_path: (size, mtime)}`, error list, hidden count |
-| 2 | `compare(src_files, dst_files, allow_dst)` | `{rel_path: status}` |
-| 3 | `build_actions(statuses, src_root, dst_root)` | list of `(from, to, overwrite, rel)` |
-| 4 | `space_check(actions, sizes)` | warnings if a target drive is short of space |
-| 5 | `run_actions(actions, workers, progress, log, cancel)` | `(copied, bytes, errors, stopped_reason)` |
+| 1 | `probe_drive(root)` | `DriveInfo`: file-system type, case sensitivity (tested by writing a probe file), writable, cluster size |
+| 2 | `scan_tree(root, progress, cancel, include_hidden)` | `ScanResult`: `files {rel: (size, mtime)}`, `errors`, `bad_dirs`, `bad_files`, `links`, `leftovers`, `skipped_hidden`, `dev` |
+| 3 | `compare(src_scan, dst_scan, allow_dst, src_drive, dst_drive)` | `{rel: Entry(rel, src_rel, dst_rel, status, note)}` |
+| 4 | `build_actions(entries, src_scan, dst_scan)` | list of `Action` (paths, overwrite flag, expected stats, roots, root identities) |
+| 5 | `space_check(actions, clusters)` | warnings if a target drive is short of space |
+| 6 | `tidy_leftovers(scan)` | removes our own unfinished temp files |
+| 7 | `run_actions(actions, workers, progress, log, cancel, verify)` | `RunResult`: copied, nbytes, errors, skipped, warnings, stopped |
 
-**Statuses:** `SAME`, `SRC_ONLY`, `DST_ONLY`, `SRC_NEWER`, `DST_NEWER`, `CONFLICT`.
+**Statuses.** Copy: `SRC_ONLY`, `DST_ONLY`, `SRC_NEWER`, `DST_NEWER`. No-op: `SAME`.
+Attention (never copied): `CONFLICT`, `TIME_SHIFT`, `BAD_DATE`, `NAME_CLASH`,
+`TYPE_CLASH`, `UNREADABLE`, `BAD_NAME`, `TOO_BIG`. `EXPLAIN` holds the user text.
 
-### Scanning
-`os.scandir` with an explicit stack (no recursion limit). On Windows the
-directory listing already includes size and time, so no extra disk call is
-needed per file, which matters over SMB. Both trees are scanned in parallel
-because they are on different devices.
+## Matching
+Paths are matched by `path_key()`: Unicode NFC, then upper-case (per character,
+so `ß` stays one character). Two names with the same key on one side give
+`NAME_CLASH` for all of them. A one-sided file's folders are re-spelled with
+the target side's existing folder spelling (`_target_rel`).
 
-### Hidden detection
-* Windows: `st_file_attributes & (HIDDEN | SYSTEM)`, plus a leading dot.
-* Linux: leading dot.
-Hidden folders are pruned, so their contents are not walked at all.
+## Compare rules (in order)
+1. any name clash on the key → `NAME_CLASH`
+2. key, or any parent folder, unreadable on either side (or the top folder) → `UNREADABLE`
+3. file vs folder of the same key, or a parent that is a file on either side → `TYPE_CLASH`
+4. one-sided: target checks (`_target_problem`) else copy
+5. |Δt| ≤ 2 s → `SAME` (equal size) or `CONFLICT`
+6. allow_dst and |Δt| = 1 h ± 2 s → `SAME` / `CONFLICT`
+7. allow_dst and |Δt| = 2..14 h ± 2 s with equal size → `TIME_SHIFT`
+8. otherwise the newer side wins, subject to target checks
 
-### Copy sequence (`copy_one`)
-1. `shutil.copy2(src, dst + ".bk_tmp")`, which keeps the mtime
-2. compare the sizes of the temp file and the source, raising if different
-3. if overwriting: clear read-only, `os.replace(dst, folder/_Recycle/name[_stamp])`
-4. `os.replace(tmp, dst)`, which is atomic on the same volume
-5. if step 4 fails, move the recycled file back, then remove the temp file
+Target checks: winner's mtime > now + 1 day → `BAD_DATE`; target needs Windows
+names (Windows, FAT/exFAT/NTFS/fuseblk/SMB, or probed case-insensitive) and a
+path part is invalid → `BAD_NAME`; target FAT32 and size > 4 GiB − 1 → `TOO_BIG`;
+target FAT family (or unknown FUSE) and mtime < 1980-01-02 → `BAD_DATE`.
 
-### Long paths
-On Windows every file call goes through `long_path()`, which adds the
-`\\?\` (or `\\?\UNC\`) prefix, so paths over 260 characters work without
-the registry setting.
+## Copy sequence (`copy_one`)
+1. `stat` source and target; compare with the scan (`_same_stat`). Changed,
+   vanished, or (for a "missing" file) now existing → `SkipCopy`
+2. `shutil.copyfile` to `<target folder>/.bk~<12 hex>.tmp`, `os.utime(ns=...)`
+   (failure is an error: dates drive the comparison), best-effort `chmod`
+   on Linux, `fsync`
+3. temp size == source size; source size/mtime unchanged since step 1;
+   optional SHA-256 compare (`verify`)
+4. overwrite: `_recycle()` (under a lock, unique name, `os.rename`), then
+   `os.replace(tmp, dst)`; on failure rename the recycled file back.
+   New file: `_place_new()` never overwrites (Windows `rename`, POSIX `link`
+   with a fallback for FAT)
+5. `fsync` the folder on Linux
 
-### Error policy
-`describe_error()` maps `errno` / `winerror` codes to plain text.
-`_is_fatal()` selects the errors that stop a run: disk full (ENOSPC / 112) and
-a lost device or network (21, 53, 64, 67, 1167, ENODEV, ENXIO). All other
-errors skip the single file. Unexpected exceptions in a worker are caught and
-reported as that file's error.
+Before every job, `root_problem()` checks both top folders still exist and have
+the same (device, inode) as at the scan. This stops a run when a USB stick is
+pulled and Linux leaves an empty mount-point folder behind. Fatal errors
+(disk full, device gone) stop the run; any other error skips one file.
+
+## Long paths
+On Windows every file call goes through `long_path()` (`\\?\` or `\\?\UNC\`),
+so paths over 260 characters work without the registry setting.
 
 ## Window threading
-Worker threads never call tkinter. They post `(kind, data)` tuples to
-`App.q`, and `poll_queue()` (every 100 ms, main thread) applies them. Worker
-bodies are wrapped in `try/except` and post `worker_error` with the traceback.
-`root.report_callback_exception` catches errors in event handlers. Both
-write to `crash.log`.
+Worker threads never call tkinter (not even `Variable.get()`); option values
+are passed in as arguments. They post `(kind, data)` tuples to `App.q`, and
+`poll_queue()` (every 100 ms, main thread) applies them. Worker bodies are
+wrapped in `try/except` and post `worker_error`; `report_callback_exception`
+catches handler errors. Both write `crash.log` with the version.
 
-Commit uses the folder paths captured at scan time (`scanned_paths`). If the
-entry boxes were edited after the scan, Commit refuses and asks for a rescan.
+Closing during a job sets `closing` and `cancel_flag`; the window is destroyed
+when the worker reports back, so in-progress copies always finish.
+
+Commit uses the folder paths captured at scan time (`scanned_paths`), refuses
+if the entry boxes changed, and re-checks root identity.
+
+## Version number
+`version.py` is the only place. `FIELD_TESTED = False` shows the yellow
+"under construction" banner and a note in each log. Bump the version and add a
+`CHANGELOG.md` line for every build handed out. CI names the downloads
+`BackupWindow-<version>` / `BackupMint-<version>`.
 
 ## Tests
-`tests/test_engine.py` builds a temporary tree covering every status, hidden
-files, read-only targets, a vanished source file, a `_Recycle` name clash and
-a 1-hour DST shift, then checks the results. CI runs it on `windows-latest`
-and `ubuntu-22.04` before PyInstaller.
+* `tests/test_engine.py`: 26 targeted tests, each simulating one failure
+  (monkey-patched `os.scandir`, `shutil.copyfile`, `os.replace`; a 1 MB tmpfs
+  for disk-full on Linux root; renaming the target mid-run for an unplug).
+* `tests/stress_test.py`: random fuzzing with invariant checks, SIGKILL crash
+  testing in a subprocess, 75,000-file scale run, and a real-USB check (`usb PATH`).
+* `tests/gui_smoke_test.py`: drives the real window under Xvfb.
+
+CI (`.github/workflows/build.yml`) runs test_engine and `stress_test.py quick`
+on both systems (plus the GUI test on Linux) before building.
 
 ## Builds
-`.github/workflows/build.yml`: a matrix of Windows and Ubuntu 22.04
-(glibc 2.35, so the binary runs on Mint 21 and 22), Python 3.12, PyInstaller
-`--onefile --windowed`. The executables are uploaded as workflow artifacts.
+Windows: Python 3.8 (last for Windows 7) + PyInstaller (supports 3.8; "should work
+on Windows 7 or newer"). Linux: Ubuntu 22.04 runner (glibc 2.35, so Mint 21+),
+Python 3.12. Both `--onefile --windowed`.

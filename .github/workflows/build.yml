@@ -10,20 +10,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Python 3.8 is the last Python that runs on Windows 7, so the
+          # Windows program is built with it: one .exe for Windows 7 to 11.
           - os: windows-latest
             name: BackupWindow
             file: dist/BackupWindow.exe
-          # Ubuntu 22.04 base so the program runs on Linux Mint 21 and 22
+            python: "3.8"
+          # Ubuntu 22.04 base (glibc 2.35) so the program runs on Linux Mint 21 and newer
           - os: ubuntu-22.04
             name: BackupMint
             file: dist/BackupMint
+            python: "3.12"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
 
       - name: Install Tk (Linux only)
         if: runner.os == 'Linux'
@@ -32,6 +36,20 @@ jobs:
       - name: Engine self-test
         run: python tests/test_engine.py
 
+      - name: Stress test (quick version)
+        run: python tests/stress_test.py quick
+
+      - name: Window smoke test (Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb
+          xvfb-run -a python tests/gui_smoke_test.py
+
+      - name: Read version number
+        id: ver
+        shell: bash
+        run: echo "version=$(python -c 'import version; print(version.__version__)')" >> "$GITHUB_OUTPUT"
+
       - name: Build
         run: |
           python -m pip install --upgrade pip pyinstaller
@@ -39,5 +57,5 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.name }}
+          name: ${{ matrix.name }}-${{ steps.ver.outputs.version }}
           path: ${{ matrix.file }}
