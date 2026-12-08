@@ -1,6 +1,6 @@
 # Backup
 
-> ⚠️ **UNDER CONSTRUCTION – not yet field-tested.** Version 1.2.0 passes an
+> ⚠️ **UNDER CONSTRUCTION – not yet field-tested.** Version 1.3.0 passes an
 > extensive automatic test suite on made-up files, but has not yet been tried
 > on real data. Until it has, test it on **copies** of your files or a spare
 > USB stick. The program shows a yellow banner saying the same thing.
@@ -16,7 +16,7 @@ before anything is copied. Then it copies only what changed, in both directions.
 
 Licensed under the GNU GPL v3 (see `LICENSE`).
 
-**Current version: 1.2.0** (see `CHANGELOG.md`). The version number is shown in
+**Current version: 1.3.0** (see `CHANGELOG.md`). The version number is shown in
 the window title, in the **About** box, and at the top of every log file.
 Please quote it when reporting a problem.
 
@@ -84,6 +84,9 @@ The folders and options you used last are remembered.
 | Show differences only | On (default): show only files that differ. Off: show every file. |
 | Include hidden and system files | Off (default): hidden and system files are left out. See section 6. |
 | Ignore daylight-saving / time-zone shifts | On (default): see section 4. |
+| Pass on deletions from source | On (default): a file you deleted from the source since this USB drive's last backup is moved to `_Recycle` on the USB drive instead of being copied back. See section 5. |
+| ...and from USB | Off (default): also pass on deletions made on the USB drive to the source. |
+| Virus-check files from USB | On (default): files coming from the USB drive into the source are checked for viruses first. See section 5. |
 | Verify copies (slower) | Off (default). On: after each copy, the copy is read back and compared byte by byte with the original. |
 | Open log folder | Opens the folder holding the log files. |
 | About | Shows the version number. |
@@ -95,6 +98,7 @@ The folders and options you used last are remembered.
 | Red | Missing on one side. The other side shows the name in grey with "(missing)". | `copy →` or `← copy` |
 | Blue | The source copy is newer. | `newer →` |
 | Purple | The USB copy is newer. | `← newer` |
+| Dark red | Deleted on one side since the last backup; the other copy will be moved to `_Recycle`. | `recycle →` or `← recycle` |
 | Orange | **Check by hand.** The program can't be sure what is right, so it leaves the file alone. Click the row to see the reason under the status line. | `check: ...` |
 | Black | Identical. Shown only when *Show differences only* is off. | |
 
@@ -152,8 +156,8 @@ normal edits and keep a scan of 75,000 files under a second on a local disk.
   If `_Recycle` already holds a file of that name, a date and time are added
   (`calc_20261208_053000.xlsx`, then `calc_20261208_053000_1.xlsx` ...) so
   every earlier version is kept too.
-* **Nothing is deleted.** A file deleted from one side is copied back from the
-  other side the next time you commit. To remove a file for good, delete it on both sides.
+* **Nothing is erased.** Files are only ever moved into `_Recycle` folders.
+  Deleted files are handled with the sync record, below.
 * Copies keep their original modified dates.
 * Four files are copied at a time, which is much faster for many small files on a NAS or USB drive.
 * After the copy, the folders are scanned again so the trees show the new state.
@@ -188,6 +192,52 @@ copying (see section 11). Unfinished temporary files are tidied up at the next C
 
 `_Recycle` folders are never scanned or copied. Empty them by hand when you are
 sure you don't need the older versions.
+
+### Deleted files and rotating several USB drives
+Each USB folder holds a small hidden file, `.backup_checker_sync.json`, the
+**sync record**. After every Commit it lists the files that were identical on
+both sides. Because it lives on the USB drive, every drive in a rotation has its
+own record, so a drive that sat on the shelf for a month still knows exactly what
+it held at its last backup.
+
+At the next Scan with that drive:
+* a file that is in the record, still unchanged on the USB, but gone from the
+  source was **deleted on the source**. Its USB copy is moved to `_Recycle` on
+  the USB drive (dark red, `recycle →`);
+* a file that is new on either side (not in the record) is copied as usual;
+* a file deleted on one side but **edited** on the other since the last backup
+  is copied back, because the edit is newer than the deletion.
+
+Deletions made **on the USB drive** are copied back to it by default, because
+files can vanish from a USB stick by accident (a FAT stick pulled out too soon
+can lose files). Tick *...and from USB* if you really delete files on the USB
+drive and want that passed on; the source copy then goes to `_Recycle`.
+
+Safety rules: the record is never used when either folder is empty (a NAS that
+isn't connected must not look like "everything was deleted"); you are warned
+before more than 10% of a side would be moved to `_Recycle`; the first backup to
+a drive (no record yet) passes on no deletions; one USB drive can hold records
+for several source folders. If the record is damaged it is ignored (files are
+copied back, the old safe behaviour) and rewritten at the next Commit.
+
+### Virus check of files coming from the USB drive
+Files copied **from the USB drive into the source** are scanned first. Files
+going to the USB drive are not, because they are already on your computer under
+your normal antivirus.
+
+* **Windows:** Microsoft Defender's scanner (`MpCmdRun.exe`), part of Windows 8,
+  10 and 11. On Windows 7 it comes with *Microsoft Security Essentials*. Each
+  folder with incoming files is scanned once; if something is found, its files
+  are scanned one by one to find which.
+* **Mint:** ClamAV. If it is not installed, the program offers to download and
+  install it (it asks for your password), then you press Commit again. You can
+  also install it yourself: `sudo apt install clamav clamav-freshclam`. The
+  virus list updates itself automatically after that.
+
+An infected file, or one the scanner couldn't check, is **not copied**. It is
+left where it is on the USB drive and listed in the result and the log
+(`VIRUS ...`). Deal with it using your antivirus. If no scanner is available you
+are asked whether to copy without a check.
 
 ## 6. Hidden and system files
 By default, hidden and system files and folders are **left out** of the scan
@@ -271,8 +321,10 @@ seconds), then closes. Nothing is left half-written.
 * Two files with the same date and size but different contents can't be told
   apart without reading every byte, so they count as the same. (Normal edits
   always change the date.)
-* Deletions and renames are not synchronised (by design, see section 5). A
-  renamed file appears under both names after the next Commit.
+* Deletions are passed on only with a sync record (see section 5). A renamed
+  file counts as one deletion plus one new file.
+* Third-party antivirus programs (Norton, Avast...) are not used for the
+  virus check; their real-time protection still checks files as they are written.
 * `_Recycle` folders grow over time; empty them by hand.
 * Designed for up to a few hundred thousand files. A scan of 75,000 files takes
   under a second on a local disk, longer over a network.
@@ -283,7 +335,7 @@ seconds), then closes. Nothing is left half-written.
 ## 11. Building from source
 The GitHub workflow (`.github/workflows/build.yml`) runs the tests on Windows
 and Linux, then builds both programs with PyInstaller. The downloads are named
-with the version, e.g. `BackupWindow-1.2.0`.
+with the version, e.g. `BackupWindow-1.3.0`.
 
 To build by hand:
 
@@ -301,7 +353,7 @@ To make a program that also runs on Windows 7, use Python **3.8.10** (the last
 
 | Command | What it does | Time |
 |---|---|---|
-| `python tests/test_engine.py` | 26 targeted tests, one per known way to lose or damage data | seconds |
+| `python tests/test_engine.py` | 36 targeted tests: one per known way to lose or damage data, plus deletions, drive rotation and virus check | seconds |
 | `python tests/stress_test.py quick` | Short random stress test (run by every GitHub build) | ~30 s |
 | `python tests/stress_test.py` | Full stress test: 2,400 rounds of random changes with injected failures, 40 runs killed mid-copy, and a 75,000-file run | ~6 min |
 | `python tests/stress_test.py usb E:\BackupTest` | Checks names, dates and case on a real USB stick. The folder must exist and be empty | seconds |
@@ -309,7 +361,7 @@ To make a program that also runs on Windows 7, use Python **3.8.10** (the last
 
 **Version number.** It is kept in one place, `version.py`. Change it there and
 add a line to `CHANGELOG.md` whenever a new build is handed out
-(1.2.0 → 1.2.1 for a bug fix, 1.3.0 for new features).
+(1.3.0 → 1.3.1 for a bug fix, 1.4.0 for new features).
 
 ## 12. Files in this repository
 | File | Purpose |
@@ -317,6 +369,7 @@ add a line to `CHANGELOG.md` whenever a new build is handed out
 | `backup_app.py` | The window: layout, buttons, trees, background threads, logs |
 | `backup_engine.py` | Scan, compare and copy logic, and error descriptions. Has no window code |
 | `version.py` | The version number (one place only) |
+| `virus_scan.py` | Virus check of incoming files (Defender / ClamAV) |
 | `CHANGELOG.md` | What changed in each version |
 | `tests/test_engine.py` | Targeted self-test of the engine, run on every build |
 | `tests/stress_test.py` | Random and crash stress tests |

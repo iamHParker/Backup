@@ -2,6 +2,18 @@
 
 Version numbers follow MAJOR.MINOR.PATCH (see `version.py`).
 
+## 1.3.0 (2026-12-08) - deletions and virus check. Not yet field-tested.
+* **Sync record** on each USB folder (`.backup_checker_sync.json`), one per
+  drive, so rotating several drives works. Files deleted from the source since
+  that drive's last backup are moved to `_Recycle` on the drive instead of
+  being copied back. Deletions on the USB are passed on only if the
+  *...and from USB* option is ticked. Never used when a side is empty; warning
+  before recycling more than 10% of a side.
+* **Virus check** of files coming from the USB: Microsoft Defender on Windows,
+  ClamAV on Mint (offers to install it). Infected or unchecked files are not
+  copied and are listed.
+* Options moved to a second row. 10 new tests; fuzz test now uses the sync record.
+
 ## 1.2.0 (2026-12-08) - safety review and hardening. Not yet field-tested.
 Everything below came out of the review in `docs/REVIEW_1.2.0.md`.
 

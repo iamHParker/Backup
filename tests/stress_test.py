@@ -104,9 +104,9 @@ def live_files(root):
     return out
 
 
-def plan(s, d, sd=None, dd=None):
+def plan(s, d, sd=None, dd=None, record=None, usb_deletions=False):
     ss, ds = e.scan_tree(s), e.scan_tree(d)
-    ent = e.compare(ss, ds, True, sd, dd)
+    ent = e.compare(ss, ds, True, sd, dd, record=record, usb_deletions=usb_deletions)
     return ss, ds, ent, e.build_actions(ent, ss, ds)
 
 
@@ -227,7 +227,9 @@ def fuzz(rounds=600, seed=12345):
             mutate(d, s)
 
         before = {"s": set(contents(s).values()), "d": set(contents(d).values())}
-        ss, ds, ent, acts = plan(s, d, sd, dd)
+        doc, rec, _ = e.load_sync_record(s, d)
+        usb_del = rnd.random() < 0.5
+        ss, ds, ent, acts = plan(s, d, sd, dd, rec, usb_del)
         attention = {k: v for k, v in ent.items() if v.status in e.ATTENTION}
 
         # sometimes something changes between the scan and the copy
@@ -267,6 +269,7 @@ def fuzz(rounds=600, seed=12345):
         with patched(shutil, "copyfile", flaky_copy), patched(os, "replace", flaky_replace):
             res = e.run_actions(acts, workers=4, cancel=cancel)
         stats["copied"] += res.copied
+        stats["recycled"] = stats.get("recycled", 0) + res.recycled
         stats["failed"] += len(res.errors)
         stats["skipped"] += len(res.skipped)
         stats["attention"] += len(attention)
@@ -282,7 +285,11 @@ def fuzz(rounds=600, seed=12345):
             assert h(s, v.src_rel) == hs, f"round {rnd_no}: flagged file changed: {k}"
             assert h(d, v.dst_rel) == hd, f"round {rnd_no}: flagged file changed: {k}"
 
-        ss2, ds2, ent2, acts2 = plan(s, d, sd, dd)
+        ss2, ds2, ent2, _ = plan(s, d, sd, dd)
+        e.save_sync_record(s, d, doc, e.update_sync_record(rec, ss2, ds2, ent2))
+        doc2, rec2, prob = e.load_sync_record(s, d)
+        assert not prob, prob
+        ss2, ds2, ent2, acts2 = plan(s, d, sd, dd, rec2, usb_del)
         for k, v in ent2.items():
             if v.status == e.SAME:
                 a, b = digest(j(s, v.src_rel)), digest(j(d, v.dst_rel))

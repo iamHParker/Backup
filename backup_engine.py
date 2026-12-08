@@ -53,6 +53,8 @@ Safety design (why the code looks the way it does)
 
 import errno
 import hashlib
+import json
+import platform
 import os
 import re
 import shutil
@@ -100,13 +102,24 @@ UNREADABLE = "could not be read"
 BAD_NAME = "name not allowed on target drive"
 TOO_BIG = "too large for target drive"
 
+# Deletions, recognised with the sync record kept on the USB drive (see below)
+DELETED_ON_SRC = "deleted on source"        # move the USB copy to _Recycle
+DELETED_ON_DST = "deleted on destination"   # move the source copy to _Recycle
+
 COPY_TO_DST = (SRC_ONLY, SRC_NEWER)
 COPY_TO_SRC = (DST_ONLY, DST_NEWER)
 ATTENTION = (CONFLICT, TIME_SHIFT, BAD_DATE, NAME_CLASH, TYPE_CLASH,
              UNREADABLE, BAD_NAME, TOO_BIG)
 
+RECYCLE_ON_DST = (DELETED_ON_SRC,)
+RECYCLE_ON_SRC = (DELETED_ON_DST,)
+
 # One-line explanations, for the window and the logs
 EXPLAIN = {
+    DELETED_ON_SRC: "This file was deleted from the source after the last backup to this USB "
+                    "drive. The USB copy will be moved to _Recycle on the USB drive (not erased).",
+    DELETED_ON_DST: "This file was deleted from the USB drive after the last backup. The source "
+                    "copy will be moved to _Recycle on the source (not erased).",
     CONFLICT: "Both copies have the same date but different sizes, so it can't be told "
               "which is right. Compare them by hand.",
     TIME_SHIFT: "Same size, but the dates differ by an exact number of hours. This is "
@@ -125,8 +138,10 @@ EXPLAIN = {
 }
 
 # Names that are always skipped (system folders and thumbnail caches).
+SYNC_FILE = ".backup_checker_sync.json"   # the sync record, kept in the USB folder
+
 ALWAYS_SKIP = {
-    RECYCLE_NAME, "System Volume Information", "$RECYCLE.BIN", "RECYCLER",
+    RECYCLE_NAME, SYNC_FILE, "System Volume Information", "$RECYCLE.BIN", "RECYCLER",
     "Thumbs.db", "desktop.ini", ".DS_Store", ".Trashes", ".fseventsd",
     ".Spotlight-V100",
 }
@@ -536,14 +551,36 @@ def _target_problem(rel, size, mtime, target, now):
     return None
 
 
-def compare(src, dst, allow_dst=True, src_drive=None, dst_drive=None, now=None):
+def _matches(info, size, mtime):
+    return info[0] == size and abs(info[1] - mtime) <= TIME_TOLERANCE
+
+
+def compare(src, dst, allow_dst=True, src_drive=None, dst_drive=None, now=None, record=None,
+            usb_deletions=False):
     """Compare two ScanResults.  Returns {rel: Entry} for every file found
     on either side.
 
     src_drive / dst_drive are DriveInfo objects from probe_drive(); they are
     optional, but without them name and size limits of the target drive
     are not checked in advance.
+
+    record is the sync record for this source/USB pair ({key: [src size,
+    src date, USB size, USB date]} of every file that was identical on both
+    sides after the last commit), from load_sync_record().  With it, a file
+    missing on one side that is unchanged on the other is recognised as
+    deleted instead of being copied back.  It is ignored if either side has
+    no files at all (a disconnected NAS must never look like "everything
+    was deleted").
+
+    Deletions made on the source are always passed on to the USB drive (its
+    copy goes to _Recycle).  Deletions made on the USB drive are passed on to
+    the source only when usb_deletions=True; otherwise the file is copied
+    back to the USB.  This is deliberate: files can vanish from a USB stick
+    by accident (a damaged FAT file system after it was pulled out too soon),
+    and that must not remove the originals.
     """
+    if not record or not src.files or not dst.files:
+        record = {}
     now = time.time() if now is None else now
     by_key_s, by_key_d = {}, {}
     for rel in src.files:
@@ -587,15 +624,27 @@ def compare(src, dst, allow_dst=True, src_drive=None, dst_drive=None, now=None):
             put(TYPE_CLASH)
             continue
 
+        rec = record.get(key)
         if drel is None:
             s_size, s_time = src.files[srel]
+            if rec and _matches(src.files[srel], rec[0], rec[1]):
+                if usb_deletions:
+                    put(DELETED_ON_DST)      # was backed up, then deleted on the USB
+                    continue
+                note = "was deleted on the USB drive; copied back"
+            else:
+                note = "changed since it was deleted on the USB drive" if rec else ""
             prob = _target_problem(srel, s_size, s_time, dst_drive, now)
-            put(*prob) if prob else put(SRC_ONLY)
+            put(*prob) if prob else put(SRC_ONLY, note)
             continue
         if srel is None:
             d_size, d_time = dst.files[drel]
+            if rec and _matches(dst.files[drel], rec[2], rec[3]):
+                put(DELETED_ON_SRC)          # was backed up, then deleted on the source
+                continue
             prob = _target_problem(drel, d_size, d_time, src_drive, now)
-            put(*prob) if prob else put(DST_ONLY)
+            note = "changed since it was deleted on the source" if rec else ""
+            put(*prob) if prob else put(DST_ONLY, note)
             continue
 
         (s_size, s_time), (d_size, d_time) = src.files[srel], dst.files[drel]
@@ -642,10 +691,11 @@ def looks_like_time_shift(entries):
 class Action:
     """One copy job."""
     __slots__ = ("rel", "from_path", "to_path", "overwrite", "from_stat", "to_stat",
-                 "from_root", "to_root", "to_dst", "devs")
+                 "from_root", "to_root", "to_dst", "devs", "kind")
 
     def __init__(self, rel, from_path, to_path, overwrite, from_stat, to_stat,
-                 from_root, to_root, to_dst, devs=None):
+                 from_root, to_root, to_dst, devs=None, kind="copy"):
+        self.kind = kind            # "copy", or "recycle" (to_path moves to _Recycle)
         self.rel, self.from_path, self.to_path = rel, from_path, to_path
         self.overwrite, self.from_stat, self.to_stat = overwrite, from_stat, to_stat
         self.from_root, self.to_root, self.to_dst = from_root, to_root, to_dst
@@ -653,7 +703,7 @@ class Action:
 
     @property
     def size(self):
-        return self.from_stat[0]
+        return self.from_stat[0] if self.kind == "copy" else 0
 
     def __repr__(self):
         return f"Action({self.from_path!r} -> {self.to_path!r}, overwrite={self.overwrite})"
@@ -714,6 +764,14 @@ def build_actions(entries, src, dst):
                                   os.path.join(src.root, e.src_rel), True,
                                   dst.files[e.dst_rel], src.files[e.src_rel],
                                   dst.root, src.root, False))
+        elif st == DELETED_ON_SRC:           # move the USB copy to _Recycle
+            actions.append(Action(e.rel, None, os.path.join(dst.root, e.dst_rel), True,
+                                  None, dst.files[e.dst_rel], src.root, dst.root, True,
+                                  kind="recycle"))
+        elif st == DELETED_ON_DST:           # move the source copy to _Recycle
+            actions.append(Action(e.rel, None, os.path.join(src.root, e.src_rel), True,
+                                  None, src.files[e.src_rel], dst.root, src.root, False,
+                                  kind="recycle"))
     devs = {src.root: src.dev, dst.root: dst.dev}
     for a in actions:
         a.devs = devs
@@ -732,6 +790,8 @@ def space_check(actions, clusters=None):
     clusters = clusters or {}
     need = {}
     for a in actions:
+        if a.kind != "copy":
+            continue
         c = clusters.get(a.to_root, 4096) or 4096
         need[a.to_root] = need.get(a.to_root, 0) + (-(-a.size // c)) * c + c
     warnings = []
@@ -982,10 +1042,27 @@ def root_problem(root, dev=None):
     return None
 
 
+def recycle_one(path, expect=None):
+    """Move a file that was deleted on the other side into _Recycle, after
+    checking it is still exactly as it was at the scan."""
+    lp = long_path(path)
+    try:
+        st = os.stat(lp)
+    except FileNotFoundError:
+        raise SkipCopy("the file has already gone")
+    if expect and not _same_stat(st, expect):
+        raise SkipCopy("the file was changed after the scan, so it was kept (press Scan again)")
+    to = _recycle(path)
+    _fsync_dir(long_path(os.path.dirname(path)))
+    return to
+
+
 class RunResult:
     """What run_actions() did.
 
     copied      number of files copied
+    recycled    number of files moved to _Recycle because they were deleted
+                on the other side
     nbytes      bytes copied
     errors      "rel: reason" for files that failed (originals untouched)
     skipped     "rel: reason" for files deliberately left alone because they
@@ -996,6 +1073,7 @@ class RunResult:
 
     def __init__(self):
         self.copied = 0
+        self.recycled = 0
         self.nbytes = 0
         self.errors = []
         self.skipped = []
@@ -1038,6 +1116,8 @@ def run_actions(actions, workers=COPY_WORKERS, progress=None, log=None, cancel=N
                 halt("Stopped early: " + why)
                 return a, None, None, "not started"
         try:
+            if a.kind == "recycle":
+                return a, recycle_one(a.to_path, a.to_stat), None, None
             recycled, warning = copy_one(a.from_path, a.to_path, a.overwrite,
                                          a.from_stat, a.to_stat, verify)
             return a, recycled, warning, None
@@ -1058,13 +1138,18 @@ def run_actions(actions, workers=COPY_WORKERS, progress=None, log=None, cancel=N
         for f in as_completed(futures):
             a, recycled, warning, err = f.result()
             done += 1
-            src, dst, rel = safe_text(a.from_path), safe_text(a.to_path), safe_text(a.rel)
+            src, dst, rel = safe_text(a.from_path or ""), safe_text(a.to_path), safe_text(a.rel)
             if err == "not started":
                 pass
+            elif a.kind == "recycle" and not err:
+                res.recycled += 1
+                if log:
+                    log(f"DELETED {dst}  (deleted on the other side)\n"
+                        f"        moved to {safe_text(recycled)}")
             elif err and err[0] == "skip":
                 res.skipped.append(f"{rel}: {err[1]}")
                 if log:
-                    log(f"SKIPPED {src}\n        reason: {err[1]}")
+                    log(f"SKIPPED {src or dst}\n        reason: {err[1]}")
             elif err:
                 res.errors.append(f"{rel}: {err[1]}")
                 if log:
@@ -1112,3 +1197,90 @@ def tidy_leftovers(scan, log=None):
             if log:
                 log(f"NOTE    could not tidy {safe_text(path)}: {describe_error(e)}")
     return n
+
+
+# ----------------------------------------------------------------------------
+# 6. Sync record (lets deletions be recognised; one per USB folder)
+# ----------------------------------------------------------------------------
+# The record is a small file, SYNC_FILE, in the chosen USB folder.  Because it
+# lives on the USB drive, each drive in a rotation has its own record and
+# knows exactly what it held after ITS last backup, however long it sat on
+# the shelf.  Inside, there is one section per source folder, so the same
+# drive can be used with several sources (or with the same NAS seen from
+# Windows and from Mint) without mixing them up.
+SYNC_FORMAT = 1
+
+
+def _pair_id(src_root):
+    return path_key(os.path.normpath(os.path.abspath(src_root)))
+
+
+def load_sync_record(src_root, dst_root):
+    """Return (document, record_for_this_source, problem).
+    record_for_this_source is {key: [src size, src date, USB size, USB date]};
+    empty when there is no record yet.  problem is "" or a description of why
+    the record could not be used (it is then ignored, which is the old,
+    safe "copy back" behaviour)."""
+    path = os.path.join(dst_root, SYNC_FILE)
+    try:
+        with open(long_path(path), encoding="utf-8") as f:
+            doc = json.load(f)
+        if not isinstance(doc, dict) or doc.get("format") != SYNC_FORMAT:
+            return {"format": SYNC_FORMAT, "pairs": {}}, {}, "the sync record has an unknown format"
+        pair = doc.get("pairs", {}).get(_pair_id(src_root), {})
+        files = pair.get("files", {})
+        if not isinstance(files, dict):
+            return {"format": SYNC_FORMAT, "pairs": {}}, {}, "the sync record is damaged"
+        return doc, files, ""
+    except FileNotFoundError:
+        return {"format": SYNC_FORMAT, "pairs": {}}, {}, ""
+    except (OSError, ValueError, AttributeError) as e:
+        return {"format": SYNC_FORMAT, "pairs": {}}, {}, f"the sync record could not be read ({e})"
+
+
+def update_sync_record(old, src, dst, entries):
+    """Work out the new record after a commit, from a fresh scan.
+    Files identical on both sides are recorded; files gone from both sides
+    are dropped; everything else keeps its previous entry."""
+    new = {}
+    present = set()
+    for e in entries.values():
+        k = path_key(e.rel)
+        present.add(k)
+        if e.status == SAME and e.src_rel and e.dst_rel:
+            ss, st = src.files[e.src_rel]
+            ds, dt = dst.files[e.dst_rel]
+            new[k] = [ss, round(st, 3), ds, round(dt, 3)]
+        elif k in old:
+            new[k] = old[k]
+    # keep entries hidden by an unreadable folder (they are not in entries
+    # only if both sides lack them, in which case they really are gone)
+    for k, v in old.items():
+        if k not in new and k not in present and (src.bad_dirs or dst.bad_dirs):
+            new[k] = v
+    return new
+
+
+def save_sync_record(src_root, dst_root, doc, files):
+    """Write the record safely (temporary file, flush, rename)."""
+    doc = dict(doc)
+    doc["format"] = SYNC_FORMAT
+    pairs = dict(doc.get("pairs", {}))
+    pairs[_pair_id(src_root)] = {
+        "source": src_root,
+        "computer": platform.node(),
+        "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "program_version": __version__,
+        "files": files,
+    }
+    doc["pairs"] = pairs
+    path = os.path.join(dst_root, SYNC_FILE)
+    tmp = os.path.join(dst_root, TMP_PREFIX + uuid.uuid4().hex[:12] + TMP_SUFFIX)
+    try:
+        with open(long_path(tmp), "w", encoding="utf-8") as f:
+            json.dump(doc, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(long_path(tmp), long_path(path))
+    finally:
+        _remove_quietly(tmp)

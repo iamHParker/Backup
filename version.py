@@ -13,7 +13,7 @@ which build produced it.  Change it here (and add a line to CHANGELOG.md)
 whenever a new build is handed out.
 """
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # While this is False the window shows an "UNDER CONSTRUCTION" banner and every
 # log says the build has not been field-tested.  Set it to True only after the

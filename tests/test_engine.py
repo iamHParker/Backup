@@ -547,6 +547,206 @@ def probe_drive_works(tmp):
     check(os.listdir(tmp) == [], "probe file removed")
 
 
+# ------------------------------------------------------- sync record tests
+def full_sync(s, d, usb_deletions=False, meddle=None):
+    """What the program does on Commit: load the record from the USB folder,
+    compare with it, copy / recycle, rescan, save the new record."""
+    doc, rec, problem = e.load_sync_record(s, d)
+    ss, ds = scan_both(s, d)
+    ent = e.compare(ss, ds, True, None, None, record=rec, usb_deletions=usb_deletions)
+    acts = e.build_actions(ent, ss, ds)
+    if meddle:
+        meddle()
+    res = e.run_actions(acts)
+    ss, ds = scan_both(s, d)
+    ent2 = e.compare(ss, ds)
+    e.save_sync_record(s, d, doc, e.update_sync_record(rec, ss, ds, ent2))
+    return ent, res, problem
+
+
+@test
+def deletion_on_source_reaches_usb(tmp):
+    s, d = j(tmp, "src"), j(tmp, "usb")
+    write(j(s, "keep.txt"), "k", 3)
+    write(j(s, "A", "old_drawing.dwg"), "obsolete", 3)
+    os.makedirs(d)
+    full_sync(s, d)
+    check(os.path.exists(j(d, e.SYNC_FILE)), "sync record written in the USB folder")
+    os.remove(j(s, "A", "old_drawing.dwg"))
+    ent, res, _ = full_sync(s, d)
+    check(statuses(ent)[j("A", "old_drawing.dwg")] == e.DELETED_ON_SRC, "recognised as deleted on source")
+    check(res.recycled == 1 and not os.path.exists(j(d, "A", "old_drawing.dwg")), "USB copy moved away")
+    check(read(j(d, "A", "_Recycle", "old_drawing.dwg")) == "obsolete", "...into _Recycle, not erased")
+    ent, res, _ = full_sync(s, d)
+    check(res.copied == 0 and res.recycled == 0, "next run: nothing to do")
+    check(not os.path.exists(j(s, "A", "old_drawing.dwg")), "not copied back to the source")
+
+
+@test
+def rotation_of_usb_drives(tmp):
+    s, a, b = j(tmp, "src"), j(tmp, "usbA"), j(tmp, "usbB")
+    for n in ("x.txt", "y.txt", "z.txt"):
+        write(j(s, n), n, 10)
+    os.makedirs(a)
+    os.makedirs(b)
+    full_sync(s, a)
+    full_sync(s, b)                      # B goes on the shelf
+    os.remove(j(s, "x.txt"))             # week 1: delete x, add new, edit y
+    write(j(s, "new.txt"), "new", 5)
+    write(j(s, "y.txt"), "y edited", 5)
+    full_sync(s, a)
+    os.remove(j(s, "z.txt"))             # week 2: delete z
+    full_sync(s, a)
+    write(j(b, "only_on_B.txt"), "made on B", 1)
+    ent, res, _ = full_sync(s, b)        # B comes back off the shelf
+    st = statuses(ent)
+    check(st["x.txt"] == st["z.txt"] == e.DELETED_ON_SRC, "both deletions recognised on the old drive")
+    check(st["new.txt"] == e.SRC_ONLY and st["y.txt"] == e.SRC_NEWER, "new and edited files copied")
+    check(st["only_on_B.txt"] == e.DST_ONLY, "file made on the USB drive copied to the source")
+    check(sorted(x for x in os.listdir(b) if not x.startswith(".") and x != e.RECYCLE_NAME) ==
+          ["new.txt", "only_on_B.txt", "y.txt"], "drive B now matches the source")
+    check(sorted(os.listdir(j(b, "_Recycle"))) == ["x.txt", "y.txt", "z.txt"],
+          "old versions on B kept in _Recycle")
+
+
+@test
+def usb_deletion_needs_permission(tmp):
+    s, d = j(tmp, "src"), j(tmp, "usb")
+    write(j(s, "f.txt"), "original", 3)
+    write(j(s, "other.txt"), "o", 3)
+    os.makedirs(d)
+    full_sync(s, d)
+    os.remove(j(d, "f.txt"))             # vanished from the USB (deleted, or FAT damage)
+    ent, res, _ = full_sync(s, d)
+    check(statuses(ent)["f.txt"] == e.SRC_ONLY and "copied back" in ent["f.txt"].note,
+          "default: copied back to the USB, original untouched")
+    check(read(j(s, "f.txt")) == "original", "source file still there")
+    os.remove(j(d, "f.txt"))
+    ent, res, _ = full_sync(s, d, usb_deletions=True)
+    check(statuses(ent)["f.txt"] == e.DELETED_ON_DST, "with the option on: passed on")
+    check(read(j(s, "_Recycle", "f.txt")) == "original", "source copy moved to _Recycle, not erased")
+
+
+@test
+def empty_source_never_means_deleted(tmp):
+    s, d = j(tmp, "src"), j(tmp, "usb")
+    write(j(s, "a.txt"), "a", 3)
+    write(j(s, "b.txt"), "b", 3)
+    os.makedirs(d)
+    full_sync(s, d)
+    for n in ("a.txt", "b.txt"):
+        os.remove(j(s, n))               # e.g. NAS not mounted: folder is there but empty
+    doc, rec, _ = e.load_sync_record(s, d)
+    ss, ds = scan_both(s, d)
+    ent = e.compare(ss, ds, record=rec)
+    check(set(statuses(ent).values()) == {e.DST_ONLY}, "nothing treated as deleted; would copy back")
+
+
+@test
+def deleted_but_changed_elsewhere_is_kept(tmp):
+    s, d = j(tmp, "src"), j(tmp, "usb")
+    write(j(s, "f.txt"), "v1", 3)
+    os.makedirs(d)
+    full_sync(s, d)
+    os.remove(j(s, "f.txt"))
+    write(j(d, "f.txt"), "v2 edited on the USB", 1)
+    ent, res, _ = full_sync(s, d)
+    check(statuses(ent)["f.txt"] == e.DST_ONLY, "edited copy wins over the deletion: copied back")
+    check(read(j(s, "f.txt")) == "v2 edited on the USB", "edit preserved")
+
+
+@test
+def deletion_skipped_if_file_changes_after_scan(tmp):
+    s, d = j(tmp, "src"), j(tmp, "usb")
+    write(j(s, "f.txt"), "v1", 3)
+    os.makedirs(d)
+    full_sync(s, d)
+    os.remove(j(s, "f.txt"))
+    ent, res, _ = full_sync(s, d, meddle=lambda: write(j(d, "f.txt"), "edited just now", mtime=NOW + 9))
+    check(res.recycled == 0 and len(res.skipped) == 1, "not moved, reported as skipped")
+    check(read(j(d, "f.txt")) == "edited just now", "edit kept")
+
+
+@test
+def record_is_per_source_folder(tmp):
+    s1, s2, d = j(tmp, "src1"), j(tmp, "src2"), j(tmp, "usb")
+    write(j(s1, "a.txt"), "a", 3)
+    os.makedirs(d)
+    full_sync(s1, d)
+    os.makedirs(s2)
+    write(j(s2, "other.txt"), "o", 3)
+    doc, rec, _ = e.load_sync_record(s2, d)
+    check(rec == {}, "a different source folder does not use this record")
+    full_sync(s2, d)
+    doc, rec1, _ = e.load_sync_record(s1, d)
+    check(rec1, "the first source's record is still there")
+
+
+@test
+def damaged_record_is_ignored(tmp):
+    s, d = j(tmp, "src"), j(tmp, "usb")
+    write(j(s, "a.txt"), "a", 3)
+    os.makedirs(d)
+    with open(j(d, e.SYNC_FILE), "w") as f:
+        f.write("{ not json")
+    ent, res, problem = full_sync(s, d)
+    check(problem and res.copied == 1, f"reported ({problem}) and run carried on")
+    doc, rec, problem2 = e.load_sync_record(s, d)
+    check(rec and not problem2, "a good record was written afterwards")
+
+
+# ------------------------------------------------------------ virus check
+@test
+def virus_check_clamav(tmp):
+    import shutil as sh
+    import hashlib
+    import virus_scan as vs
+    if IS_WIN or not sh.which("clamscan"):
+        print("    (skipped: ClamAV not installed here)")
+        return
+    eicar = r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    db = j(tmp, "test.hdb")
+    with open(db, "w") as f:
+        f.write(f"{hashlib.md5(eicar.encode()).hexdigest()}:{len(eicar)}:EICAR-Test\n")
+    write(j(tmp, "usb", "sub dir", "bad: name.com"), eicar)
+    write(j(tmp, "usb", "good.txt"), "fine")
+    old = list(vs.CLAMSCAN_EXTRA)
+    vs.CLAMSCAN_EXTRA[:] = ["-d", db]
+    try:
+        r = vs.scan_files(vs.find_scanner(), [j(tmp, "usb", "sub dir", "bad: name.com"),
+                                              j(tmp, "usb", "good.txt"), j(tmp, "usb", "gone.txt")])
+    finally:
+        vs.CLAMSCAN_EXTRA[:] = old
+    check(list(r.infected) == [j(tmp, "usb", "sub dir", "bad: name.com")], "test virus found")
+    check(list(r.failed) == [j(tmp, "usb", "gone.txt")], "unreadable file reported as not checked")
+    check(r.clean == 1, "clean file passed")
+
+
+@test
+def virus_check_defender_logic(tmp):
+    import virus_scan as vs
+    calls = []
+
+    def fake(scanner, target):
+        calls.append(target)
+        if target.endswith("bad.exe"):
+            return 2, "Virus:DOS/EICAR_Test_File"
+        if target == "C:/dirty":
+            return 2, ""
+        if target.endswith("weird.bin"):
+            return 1, ""
+        return 0, ""
+
+    with patched(vs, "_defender_scan_one", fake):
+        r = vs.scan_files(vs.Scanner("defender", "MpCmdRun.exe"),
+                          ["C:/clean/a.txt", "C:/clean/b.txt", "C:/dirty/bad.exe",
+                           "C:/dirty/ok.txt", "C:/dirty/weird.bin"])
+    check(r.clean == 3 and list(r.infected) == ["C:/dirty/bad.exe"], "only the infected file blocked")
+    check(list(r.failed) == ["C:/dirty/weird.bin"], "scanner error = not checked")
+    check(calls.count("C:/clean") == 1 and "C:/clean/a.txt" not in calls,
+          "clean folder scanned once, not file by file")
+
+
 # ------------------------------------------------------------------ runner
 def main(selected=None):
     failed = []

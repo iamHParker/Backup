@@ -23,6 +23,11 @@ import tkinter as tk  # noqa: E402
 from tkinter import messagebox  # noqa: E402
 import backup_app as app  # noqa: E402
 import backup_engine as eng  # noqa: E402
+import virus_scan as vs  # noqa: E402
+import shutil  # noqa: E402
+
+EICAR = (r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
+CLAM = shutil.which("clamscan") and not eng.IS_WINDOWS
 
 asked = []
 
@@ -69,6 +74,18 @@ def main():
         put(os.path.join(s, "Clash.txt"), "a")
         put(os.path.join(s, "clash.txt"), "b")
 
+    if CLAM:
+        # a private one-line virus list that recognises the harmless EICAR test file
+        import hashlib
+        db = os.path.join(tmp, "test.hdb")
+        with open(db, "w") as f:
+            f.write(f"{hashlib.md5(EICAR.encode()).hexdigest()}:{len(EICAR)}:EICAR-Test-File\n")
+        vs.CLAMSCAN_EXTRA[:] = ["-d", db]
+        print("  (using ClamAV with a test virus list)")
+    else:
+        vs.find_scanner = lambda: None          # no scanner: the user is asked
+        vs.install_command = lambda: None
+
     root = tk.Tk()
     a = app.App(root)
     assert app.APP_VERSION in root.title(), root.title()
@@ -112,6 +129,29 @@ def main():
         text = f.read()
     assert f"{app.APP_TITLE} {app.APP_VERSION}" in text.splitlines()[0]
     print("  ok - log written with version:", text.splitlines()[0])
+    assert os.path.exists(os.path.join(d, eng.SYNC_FILE))
+    print("  ok - sync record saved on the USB folder")
+
+    # a file deleted from the source is recognised and its USB copy recycled
+    os.remove(os.path.join(s, "Job1", "calc 1.txt"))
+    if CLAM:
+        put(os.path.join(d, "usb_only", "infected.com"), EICAR, 50)
+    a.start_scan()
+    pump(root, lambda: not a.busy)
+    st = a.entries[os.path.join("Job1", "calc 1.txt")].status
+    assert st == eng.DELETED_ON_SRC, st
+    asked.clear()
+    a.start_commit()
+    pump(root, lambda: any(m.startswith("Copied") or "virus" in m for k, m in asked if k != "askokcancel") and not a.busy)
+    pump(root, lambda: not a.busy)
+    assert not os.path.exists(os.path.join(d, "Job1", "calc 1.txt"))
+    assert os.path.exists(os.path.join(d, "Job1", "_Recycle", "calc 1.txt"))
+    assert not os.path.exists(os.path.join(s, "Job1", "calc 1.txt")), "deleted file came back"
+    print("  ok - deletion passed on: USB copy moved to _Recycle, not copied back")
+    if CLAM:
+        assert not os.path.exists(os.path.join(s, "usb_only", "infected.com")), "virus copied in!"
+        assert any("VIRUS FOUND" in m for k, m in asked), asked
+        print("  ok - test virus on the USB was found and NOT copied to the source")
 
     # close the window during a copy: must finish cleanly, no temp files
     for i in range(2000):

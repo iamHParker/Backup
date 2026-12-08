@@ -41,6 +41,7 @@ from tkinter import ttk, filedialog, messagebox
 from concurrent.futures import ThreadPoolExecutor
 
 import backup_engine as eng
+import virus_scan as vs
 from version import __version__, FIELD_TESTED
 
 APP_TITLE = "Backup Checker"
@@ -60,6 +61,7 @@ COLOURS = {
     eng.DST_NEWER: "#8000A0",     # purple - USB is newer
 }
 COLOURS.update({st: ORANGE for st in eng.ATTENTION})   # orange - check by hand
+COLOURS[eng.DELETED_ON_SRC] = COLOURS[eng.DELETED_ON_DST] = "#7A0000"   # dark red - deleted
 # Text shown in the Action column
 ARROWS = {
     eng.SAME: "",
@@ -75,6 +77,8 @@ ARROWS = {
     eng.UNREADABLE: "unreadable",
     eng.BAD_NAME: "check: name",
     eng.TOO_BIG: "too big",
+    eng.DELETED_ON_SRC: "recycle  \u2192",
+    eng.DELETED_ON_DST: "\u2190  recycle",
 }
 
 
@@ -132,6 +136,10 @@ class App:
         self.allow_dst = tk.BooleanVar(value=True)
         self.include_hidden = tk.BooleanVar(value=False)
         self.verify = tk.BooleanVar(value=False)
+        self.pass_deletions = tk.BooleanVar(value=True)
+        self.usb_deletions = tk.BooleanVar(value=False)
+        self.virus_check = tk.BooleanVar(value=True)
+        self.record = ({}, {}, "")      # sync record: (document, this pair's files, problem)
         self.load_settings()
 
         self.build_ui()
@@ -165,13 +173,21 @@ class App:
         self.btn_cancel.pack(side="left")
         ttk.Checkbutton(bar, text="Show differences only", variable=self.diff_only,
                         command=self.refresh_trees).pack(side="left", padx=(12, 6))
-        ttk.Checkbutton(bar, text="Include hidden and system files", variable=self.include_hidden,
-                        command=self.options_changed).pack(side="left", padx=6)
-        ttk.Checkbutton(bar, text="Ignore daylight-saving / time-zone shifts", variable=self.allow_dst,
-                        command=self.options_changed).pack(side="left", padx=6)
-        ttk.Checkbutton(bar, text="Verify copies (slower)", variable=self.verify).pack(side="left", padx=6)
         ttk.Button(bar, text="About", command=self.about).pack(side="right")
         ttk.Button(bar, text="Open log folder", command=self.open_logs).pack(side="right", padx=4)
+
+        opts = ttk.Frame(self.root, padding=(6, 4, 6, 0))
+        opts.pack(fill="x")
+        ttk.Checkbutton(opts, text="Include hidden and system files", variable=self.include_hidden,
+                        command=self.options_changed).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(opts, text="Ignore daylight-saving / time-zone shifts", variable=self.allow_dst,
+                        command=self.options_changed).pack(side="left", padx=8)
+        ttk.Checkbutton(opts, text="Pass on deletions from source", variable=self.pass_deletions,
+                        command=self.options_changed).pack(side="left", padx=8)
+        ttk.Checkbutton(opts, text="...and from USB", variable=self.usb_deletions,
+                        command=self.options_changed).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(opts, text="Virus-check files from USB", variable=self.virus_check).pack(side="left", padx=8)
+        ttk.Checkbutton(opts, text="Verify copies (slower)", variable=self.verify).pack(side="left", padx=8)
 
         panes = ttk.PanedWindow(self.root, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=6, pady=6)
@@ -280,7 +296,7 @@ class App:
         return True
 
     # --------------------------------------------------------------- scan
-    def start_scan(self):
+    def start_scan(self, update_record=False):
         if self.busy or not self.check_folders():
             return
         self.save_settings()
@@ -292,10 +308,11 @@ class App:
         self.progress.start(10)
         self.status.config(text="Scanning...")
         args = (self.src_var.get().strip(), self.dst_var.get().strip(),
-                self.allow_dst.get(), self.include_hidden.get())
+                self.allow_dst.get(), self.include_hidden.get(),
+                self.pass_deletions.get(), self.usb_deletions.get(), update_record)
         threading.Thread(target=self.scan_worker, args=args, daemon=True).start()
 
-    def scan_worker(self, src, dst, allow, hidden):
+    def scan_worker(self, src, dst, allow, hidden, deletions, usb_deletions, update_record):
         """Runs on a background thread.  Never touches the window."""
         try:
             t0 = time.time()
@@ -320,14 +337,25 @@ class App:
             if self.cancel_flag or ss.cancelled or ds.cancelled:
                 self.q.put(("scan_cancelled", None))
                 return
-            entries = eng.compare(ss, ds, allow, sdrive, ddrive)
+            doc, rec, problem = eng.load_sync_record(src, dst)
+            if update_record and not (ss.top_unreadable or ds.top_unreadable):
+                # Right after a commit: remember what is now identical on both sides
+                plain = eng.compare(ss, ds, allow, sdrive, ddrive)
+                rec = eng.update_sync_record(rec, ss, ds, plain)
+                try:
+                    eng.save_sync_record(src, dst, doc, rec)
+                    doc, rec, problem = eng.load_sync_record(src, dst)
+                except OSError as e:
+                    problem = f"the sync record could not be saved on the USB drive ({eng.describe_error(e)})"
+            entries = eng.compare(ss, ds, allow, sdrive, ddrive,
+                                  record=rec if deletions else None, usb_deletions=usb_deletions)
             self.q.put(("scan_done", (src, dst, ss, ds, (sdrive, ddrive), entries,
-                                      time.time() - t0)))
+                                      time.time() - t0, (doc, rec, problem))))
         except Exception:
             self.q.put(("worker_error", ("scanning", traceback.format_exc())))
 
     def scan_finished(self, data):
-        src, dst, self.src_scan, self.dst_scan, self.drives, self.entries, secs = data
+        src, dst, self.src_scan, self.dst_scan, self.drives, self.entries, secs, self.record = data
         self.scanned_paths = (src, dst)
         ss, ds = self.src_scan, self.dst_scan
         self.progress.stop()
@@ -338,7 +366,14 @@ class App:
         hidden = ss.skipped_hidden + ds.skipped_hidden
         if hidden:
             text += f"   {hidden:,} hidden/system items skipped."
+        if not self.record[1]:
+            text += "   (First backup to this USB folder: no sync record yet, so deletions can't be recognised.)"
         self.status.config(text=text)
+        if self.record[2]:
+            messagebox.showwarning(APP_TITLE, f"Note: {self.record[2]}.\n\nDeletions will not be "
+                                              "recognised this time; files missing on one side are "
+                                              "copied back as before. A new record is written after "
+                                              "the next Commit.")
 
         if ss.top_unreadable or ds.top_unreadable:
             which = src if ss.top_unreadable else dst
@@ -396,8 +431,11 @@ class App:
         to_dst = sum(c.get(s, 0) for s in eng.COPY_TO_DST)
         to_src = sum(c.get(s, 0) for s in eng.COPY_TO_SRC)
         att = sum(c.get(s, 0) for s in eng.ATTENTION)
+        dels = c.get(eng.DELETED_ON_SRC, 0) + c.get(eng.DELETED_ON_DST, 0)
         txt = (f"{len(self.entries):,} files.  Same: {c.get(eng.SAME, 0):,}.  "
                f"To copy \u2192 USB: {to_dst:,}.  To copy \u2190 source: {to_src:,}.")
+        if dels:
+            txt += f"  Deleted on one side (other copy \u2192 _Recycle): {dels:,}."
         if att:
             txt += f"  Check by hand (orange, not copied): {att:,}."
         return txt
@@ -471,7 +509,7 @@ class App:
     def show_detail(self, iid):
         """Explain an orange row in plain words under the status line."""
         e = self.entries.get(self.iids.get(iid, ""))
-        if e and e.status in eng.ATTENTION:
+        if e and (e.status in eng.ATTENTION or e.status in eng.EXPLAIN):
             self.detail.config(text=f"{eng.safe_text(e.rel)}:  {eng.EXPLAIN[e.status]}"
                                     + (f"  ({e.note})" if e.note else ""))
         else:
@@ -502,8 +540,11 @@ class App:
             messagebox.showinfo(APP_TITLE, "Nothing to copy.")
             return
 
-        to_dst = [a for a in actions if a.to_dst]
-        to_src = [a for a in actions if not a.to_dst]
+        copies = [a for a in actions if a.kind == "copy"]
+        to_dst = [a for a in copies if a.to_dst]
+        to_src = [a for a in copies if not a.to_dst]
+        del_usb = [a for a in actions if a.kind == "recycle" and a.to_dst]
+        del_src = [a for a in actions if a.kind == "recycle" and not a.to_dst]
         total = sum(a.size for a in actions)
 
         # Sanity checks that catch "wrong folder" and "drive not connected"
@@ -521,6 +562,15 @@ class App:
                                        "sides?\n\nContinue anyway?", icon="warning", default="no"):
                 return
 
+        for dels, where, n in ((del_usb, "the USB drive", n_dst), (del_src, "the SOURCE", n_src)):
+            if len(dels) > 20 and len(dels) > 0.1 * max(1, n):
+                if not messagebox.askyesno(APP_TITLE, f"WARNING: {len(dels):,} files were deleted on the "
+                                           f"other side since the last backup, so their copies on {where} "
+                                           "would be moved to _Recycle.\n\nThat is a lot. Is the right "
+                                           "folder chosen, and is the drive or NAS fully connected?\n\n"
+                                           "Continue anyway?", icon="warning", default="no"):
+                    return
+
         # Make sure each target drive has room before starting
         clusters = {d.root: d.cluster for d in self.drives if d}
         space = eng.space_check(actions, clusters)
@@ -531,15 +581,30 @@ class App:
                                        icon="warning", default="no"):
                 return
 
-        over = sum(1 for a in actions if a.overwrite)
+        over = sum(1 for a in copies if a.overwrite)
         att = sum(1 for e in self.entries.values() if e.status in eng.ATTENTION)
-        msg = (f"Copy {len(actions):,} files ({fmt_size(total)})?\n\n"
+        msg = (f"Copy {len(copies):,} files ({fmt_size(total)})?\n\n"
                f"  Source \u2192 USB:  {len(to_dst):,}\n"
-               f"  USB \u2192 Source:  {len(to_src):,}\n\n"
-               f"{over:,} older copies will be moved to a '{eng.RECYCLE_NAME}' folder\n"
-               f"inside their own directory. Nothing is deleted.")
+               f"  USB \u2192 Source:  {len(to_src):,}\n")
+        if del_usb or del_src:
+            msg += (f"\nDeleted since the last backup:\n"
+                    f"  {len(del_usb):,} USB copies of files deleted from the source\n"
+                    f"  {len(del_src):,} source copies of files deleted from the USB\n"
+                    f"will be moved to '{eng.RECYCLE_NAME}'.\n")
+        msg += (f"\n{over:,} older copies will be moved to a '{eng.RECYCLE_NAME}' folder\n"
+                f"inside their own directory. Nothing is erased.")
         if att:
             msg += f"\n\n{att:,} orange 'check by hand' files will be left alone."
+        scanner = None
+        if self.virus_check.get() and to_src:
+            scanner = self.get_scanner(len(to_src))
+            if scanner == "stop":
+                return
+            if scanner:
+                msg += (f"\n\nThe {len(to_src):,} files coming from the USB drive will first be "
+                        f"checked for viruses with {scanner.name}.")
+            else:
+                msg += "\n\nFiles from the USB drive will NOT be virus-checked."
         if not messagebox.askokcancel(APP_TITLE, msg):
             return
         try:
@@ -557,10 +622,67 @@ class App:
         self.progress.config(mode="determinate", maximum=len(actions), value=0)
         threading.Thread(target=self.commit_worker,
                          args=(actions, log_path, src, dst, self.verify.get(),
-                               self.include_hidden.get(), self.allow_dst.get()),
+                               self.include_hidden.get(), self.allow_dst.get(), scanner),
                          daemon=True).start()
 
-    def commit_worker(self, actions, log_path, src, dst, verify, hidden, allow):
+    def get_scanner(self, n_files):
+        """Find the virus scanner, offering to install ClamAV on Mint.
+        Returns a Scanner, None (copy without a check, user agreed) or "stop"."""
+        sc = vs.find_scanner()
+        if sc and sc.ready:
+            return sc
+        if not vs.IS_WINDOWS:
+            if sc is None:
+                q = ("The ClamAV virus scanner is not installed on this computer.\n\n"
+                     "Download and install it now? Your password will be asked for. "
+                     "It takes a few minutes; press Commit again when it has finished.")
+                cmd = vs.install_command()
+            else:
+                q = (f"{sc.problem}.\n\nDownload the virus list now? Your password will be asked "
+                     "for. Press Commit again when it has finished.")
+                cmd = vs.update_command()
+            if cmd and messagebox.askyesno(APP_TITLE, q):
+                self.start_install(cmd)
+                return "stop"
+            if not cmd:
+                messagebox.showinfo(APP_TITLE, "To install ClamAV, open a terminal and type:\n\n"
+                                               f"    {vs.MANUAL_INSTALL}")
+        if messagebox.askyesno(APP_TITLE, f"No virus scanner is available, so the {n_files:,} files "
+                                          "coming from the USB drive can't be checked.\n\n"
+                                          "Copy them without a virus check?", icon="warning", default="no"):
+            return None
+        return "stop"
+
+    def start_install(self, cmd):
+        self.set_busy(True)
+        self.btn_cancel.config(state="disabled")
+        self.progress.config(mode="indeterminate")
+        self.progress.start(10)
+        self.status.config(text="Installing / updating the ClamAV virus scanner (this can take a few minutes)...")
+
+        def work():
+            ok, out = vs.run_command(cmd)
+            self.q.put(("install_done", (ok, out)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def install_finished(self, data):
+        ok, out = data
+        self.progress.stop()
+        self.progress.config(mode="determinate", value=0)
+        self.set_busy(False)
+        sc = vs.find_scanner()
+        if sc and sc.ready:
+            self.status.config(text="ClamAV is ready. Press Commit to copy.")
+            messagebox.showinfo(APP_TITLE, "ClamAV is installed and ready.\nPress Commit (copy) again.")
+        else:
+            write_crash_log("ClamAV install/update output:\n" + out)
+            self.status.config(text="ClamAV could not be set up.")
+            messagebox.showwarning(APP_TITLE, "ClamAV could not be set up"
+                                   + (f" ({sc.problem})" if sc else "") + ".\n\n"
+                                   f"You can install it in a terminal with:\n    {vs.MANUAL_INSTALL}\n\n"
+                                   "Details are in crash.log in the log folder.")
+
+    def commit_worker(self, actions, log_path, src, dst, verify, hidden, allow, scanner):
         """Runs on a background thread.  Never touches the window."""
         lf = None
         try:
@@ -591,6 +713,29 @@ class App:
             if tidied:
                 log("")
 
+            # Virus check of everything coming in from the USB drive
+            blocked = []
+            incoming = [a for a in actions if a.kind == "copy" and not a.to_dst]
+            if scanner and incoming:
+                self.q.put(("status", f"Checking {len(incoming):,} files from the USB drive for "
+                                      f"viruses with {scanner.name}..."))
+                log(f"Virus check of {len(incoming)} incoming files with {scanner.name} ({scanner.path})")
+                rep = vs.scan_files(scanner, [a.from_path for a in incoming],
+                                    cancel=lambda: self.cancel_flag)
+                bad = {}
+                for p, name in rep.infected.items():
+                    bad[p] = f"VIRUS FOUND ({name}) - not copied, left on the USB drive"
+                for p, why in rep.failed.items():
+                    bad.setdefault(p, f"{why} - not copied")
+                for p, why in bad.items():
+                    log(("VIRUS   " if p in rep.infected else "NOT CHECKED ") + f"{eng.safe_text(p)}\n        {why}")
+                blocked = [f"{eng.safe_text(a.rel)}: {bad[a.from_path]}" for a in incoming if a.from_path in bad]
+                actions = [a for a in actions if a.from_path not in bad]
+                log(f"Virus check: {rep.clean} clean, {len(rep.infected)} infected, "
+                    f"{len(rep.failed)} could not be checked\n")
+            elif incoming:
+                log("Virus check: OFF or no scanner available - incoming files were not checked\n")
+
             def prog(done, total):
                 self.q.put(("copy_progress", (done, total)))
 
@@ -606,6 +751,7 @@ class App:
                 f"Failed: {len(res.errors)}.  Skipped (changed since scan): {len(res.skipped)}.")
             if res.stopped:
                 log(f"Run ended early: {res.stopped}")
+            res.blocked = blocked
             self.q.put(("copy_done", (res, secs, log_path)))
         except Exception:
             self.q.put(("worker_error", ("copying", traceback.format_exc())))
@@ -624,6 +770,12 @@ class App:
             return
         rate = res.nbytes / secs / 1048576 if secs > 0 else 0
         msg = f"Copied {res.copied:,} files ({fmt_size(res.nbytes)}) in {secs:.1f} s  ({rate:.1f} MB/s)."
+        if res.recycled:
+            msg += f"\nMoved {res.recycled:,} copies of deleted files to _Recycle."
+        blocked = getattr(res, "blocked", [])
+        if blocked:
+            msg = (f"{len(blocked):,} files from the USB drive were NOT copied because of the virus "
+                   f"check:\n" + "\n".join(blocked[:6]) + "\n\n" + msg)
         if res.stopped == "cancelled":
             msg = "Cancelled.\n\n" + msg
         elif res.stopped:
@@ -636,9 +788,9 @@ class App:
                     f"the scan. First few:\n" + "\n".join(res.skipped[:4]))
         if log_path:
             msg += f"\n\nFull details: {log_path}"
-        bad = res.errors or res.stopped or res.skipped
+        bad = res.errors or res.stopped or res.skipped or blocked
         (messagebox.showwarning if bad else messagebox.showinfo)(APP_TITLE, msg)
-        self.start_scan()      # rescan so the trees show the new state
+        self.start_scan(update_record=True)   # rescan, and save the sync record on the USB drive
 
     # ---------------------------------------------------------- the queue
     def poll_queue(self):
@@ -671,6 +823,8 @@ class App:
                     self.commit_finished(data)
                     if self.closing:
                         return
+                elif kind == "install_done":
+                    self.install_finished(data)
                 elif kind == "worker_error":
                     self.worker_failed(*data)
                     if self.closing:
@@ -714,6 +868,9 @@ class App:
             self.allow_dst.set(bool(s.get("allow_dst", True)))
             self.include_hidden.set(bool(s.get("include_hidden", False)))
             self.verify.set(bool(s.get("verify", False)))
+            self.pass_deletions.set(bool(s.get("pass_deletions", True)))
+            self.usb_deletions.set(bool(s.get("usb_deletions", False)))
+            self.virus_check.set(bool(s.get("virus_check", True)))
         except (OSError, ValueError, AttributeError, tk.TclError):
             pass
 
@@ -725,6 +882,9 @@ class App:
                            "allow_dst": self.allow_dst.get(),
                            "include_hidden": self.include_hidden.get(),
                            "verify": self.verify.get(),
+                           "pass_deletions": self.pass_deletions.get(),
+                           "usb_deletions": self.usb_deletions.get(),
+                           "virus_check": self.virus_check.get(),
                            "version": APP_VERSION}, f, indent=2)
             os.replace(tmp, SETTINGS)
         except OSError:

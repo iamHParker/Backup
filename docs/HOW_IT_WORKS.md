@@ -69,6 +69,29 @@ the same (device, inode) as at the scan. This stops a run when a USB stick is
 pulled and Linux leaves an empty mount-point folder behind. Fatal errors
 (disk full, device gone) stop the run; any other error skips one file.
 
+## Sync record (deletions)
+`SYNC_FILE` in the USB folder: `{"format":1, "pairs": {path_key(abs source): {source,
+computer, saved, program_version, files: {key: [src size, src mtime, usb size,
+usb mtime]}}}}`. `load_sync_record` returns the pair's `files`;
+`compare(record=..., usb_deletions=...)` turns a one-sided key into
+`DELETED_ON_SRC` / `DELETED_ON_DST` when the remaining copy still matches the
+record (size equal, mtime within 2 s). The record is ignored if either scan has
+no files. `update_sync_record` (run by the post-commit scan in the app) records
+every `SAME` pair, drops keys gone from both sides, and keeps the rest.
+`save_sync_record` writes temp + fsync + replace. Deletion jobs are `Action`s with
+`kind="recycle"`; `recycle_one` re-checks the file against the scan first.
+
+## Virus check (`virus_scan.py`)
+Only USB to source copies. `find_scanner()`: Windows `MpCmdRun.exe` (Defender
+platform folder, Program Files, or Security Essentials on Windows 7); Linux
+`clamscan` (not ready without a `.cvd/.cld` database). Defender: one scan per
+parent folder (`-Scan -ScanType 3 -File <folder> -DisableRemediation`; exit 0
+clean, 2 threat), per file only if the folder is not clean. ClamAV: one call
+with `-f listfile`; `FOUND` lines are infections, other messages about a listed
+file mean "not checked". Blocked files are removed from the job list in
+`commit_worker` and logged. Install on Mint: `pkexec sh -c "apt-get install -y
+clamav clamav-freshclam && freshclam"`.
+
 ## Long paths
 On Windows every file call goes through `long_path()` (`\\?\` or `\\?\UNC\`),
 so paths over 260 characters work without the registry setting.
@@ -93,7 +116,7 @@ if the entry boxes changed, and re-checks root identity.
 `BackupWindow-<version>` / `BackupMint-<version>`.
 
 ## Tests
-* `tests/test_engine.py`: 26 targeted tests, each simulating one failure
+* `tests/test_engine.py`: 36 targeted tests, each simulating one failure
   (monkey-patched `os.scandir`, `shutil.copyfile`, `os.replace`; a 1 MB tmpfs
   for disk-full on Linux root; renaming the target mid-run for an unplug).
 * `tests/stress_test.py`: random fuzzing with invariant checks, SIGKILL crash
